@@ -21,7 +21,6 @@
 #include "core/dworker.h"
 #include "core/dfuncalls.h"
 #include "channel/chnl_api.h"
-#include "dispatcher/ddispatcher.h"
 #include "common/uk_netlink.h"
 
 #define GENL_RECV_BATCH 8U
@@ -465,7 +464,10 @@ static int genl_ctrl_resolve_locked(struct genl_chnl *ch, const struct nlmsghdr 
     return Success;
 }
 
-/* flatten the attributes into the dispatcher envelope and queue it */
+/* decode the attributes and hand the payload straight to the target component.
+ * there is no envelope in between any more: the bytes queued here are exactly
+ * what the target handler used to receive from the dispatcher, so the detour
+ * only cost one queue hop, one pool slot and two extra copies of the payload */
 static int genl_forward(struct genl_chnl *ch, const struct nlmsghdr *nlh)
 {
     const struct genlmsghdr *ghdr = NULL;
@@ -476,12 +478,9 @@ static int genl_forward(struct genl_chnl *ch, const struct nlmsghdr *nlh)
     const char *target = NULL;
     const void *data = NULL;
     uint32_t act = 0;
-    struct genl_upmsg *up = NULL;
-    char payload[GENL_TASK_DATA_MAX];
     unsigned int attr_len = 0;
-    unsigned int target_len = 0;
     unsigned int data_len = 0;
-    unsigned int total = 0;
+    unsigned int msgid = 0;
 
     if (unlikely(nlh->nlmsg_len < NLMSG_HDRLEN + GENL_HDRLEN))
     {
@@ -508,13 +507,12 @@ static int genl_forward(struct genl_chnl *ch, const struct nlmsghdr *nlh)
     target_nla = tb[NLATTR_TARGET];
     if (unlikely(!genl_nla_is_str(target_nla)))
     {
-        // without a target the dispatcher cannot route the payload anywhere
+        // without a target there is nothing to hand the payload to
         derror("[%s] event without a target string, message dropped\n", ChGenericNetlinkName);
         return Fail;
     }
 
     target = genl_nla_data(target_nla);
-    target_len = (unsigned int)strlen(target);
 
     data_nla = tb[NLATTR_DATA];
     if (data_nla != NULL)
@@ -523,33 +521,34 @@ static int genl_forward(struct genl_chnl *ch, const struct nlmsghdr *nlh)
         data_len = genl_nla_payload(data_nla);
     }
 
+    // the action selects the message id, so an out of range one would land in
+    // a message id namespace that belongs to another producer. bound it by the
+    // protocol enum; the msgid table in dmsgid.h has to stay in step with it
     act_nla = tb[NLATTR_ACTION];
     if (act_nla != NULL && genl_nla_payload(act_nla) >= sizeof(uint32_t))
     {
         act = *(const uint32_t *)genl_nla_data(act_nla);
     }
+    if (unlikely(act > (uint32_t)ACT_REMOVE))
+    {
+        derror("[%s] event for [%s] carries invalid act[%u], message dropped\n",
+            ChGenericNetlinkName, target, act);
+        return Fail;
+    }
+    msgid = MSGID_GENL_ACTION_START + act;
 
-    total = (unsigned int)sizeof(*up) + target_len + 1 + data_len;
-    if (unlikely(total > sizeof(payload)))
+    if (unlikely(data_len > GENL_TASK_DATA_MAX))
     {
         derror("[%s] event for [%s] too large: %u bytes, dropped\n",
-            ChGenericNetlinkName, target, total);
+            ChGenericNetlinkName, target, data_len);
         return Fail;
     }
 
-    up = (struct genl_upmsg *)payload;
-    up->target_len = (uint16_t)target_len;
-    up->data_len = (uint16_t)data_len;
-    up->act = act;
-    memcpy(up->body, target, target_len);
-    up->body[target_len] = '\0';
-    if (data_len > 0)
-    {
-        memcpy(up->body + target_len + 1, data, data_len);
-    }
-
-    if (unlikely(task_enqueue_by_id(ch->ch.comp.dcompid, ModDispatcherId,
-            MSGID_INPUT_GENERIC_NETLINK, total, payload) != Success))
+    /* task_submit() copies the payload before it returns, so pointing it at the
+     * receive buffer is safe. never turn this into a deferred post: the caller
+     * reuses that buffer for the next datagram of the read loop */
+    if (unlikely(task_enqueue_by_name(ch->ch.comp.dcompid, target, msgid,
+            data_len, data) != Success))
     {
         derror("[%s] task queue rejected the event for [%s]\n",
             ChGenericNetlinkName, target);

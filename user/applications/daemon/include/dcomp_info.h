@@ -26,8 +26,10 @@
 #define ChUeventName "channel.uevent"
 
 
-#define ModDispatcherId (DCOMPID_MODULE_START + 0U)
-#define ModDispatcherName "module.dispatcher"
+// MODULE_START + 0 is deliberately left free: it used to hold module.dispatcher.
+// the status dump that target used to trigger is answered by channel/sock_proto.c
+// right on the receiving channel, so no component and no id are needed. the
+// other module ids keep their numbers, they are part of the wire protocol
 
 #define ModSignalId (DCOMPID_MODULE_START + 1U)
 #define ModSignalName "module.signal"

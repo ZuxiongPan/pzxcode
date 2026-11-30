@@ -109,7 +109,7 @@ static void timer_work_func(struct work_struct *work)
 
     ticks++;
     len = snprintf(payload, sizeof(payload), "ABCD ticks = %d wxyz", ticks);
-    ret = genl_async_send(USER_DISPATCHER_MODNAME, ACT_TEST, payload, len + 1);
+    ret = genl_async_send(USER_TEST_MODNAME, ACT_TEST, payload, len + 1);
     if (ret && ret != -ESRCH)
         pr_err("genl_async_send failed: ret = %d\n", ret);
 

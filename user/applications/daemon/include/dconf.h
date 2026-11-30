@@ -24,6 +24,7 @@
 
 // UNIX_PATH_MAX in linux is 108 
 #define UDS_PATH "/var/armd.sock"
+#define SOCK_PROTO_DEBUG_TARGET "debug"
 #define LISTENED_CLIENT_NUM 2
 #define CLIENT_MAXNUM 5
 #define TCP_PORT 8888

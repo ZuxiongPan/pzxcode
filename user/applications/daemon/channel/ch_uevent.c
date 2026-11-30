@@ -14,7 +14,6 @@
 #include "core/dworker.h"
 #include "core/dchannel.h"
 #include "core/dfuncalls.h"
-#include "dispatcher/ddispatcher.h"
 
 #define UEVENT_RECV_BATCH 8U
 #define UEVENT_RECV_BUF_SIZE LINUX_PAGE_SIZE
@@ -22,7 +21,46 @@
 
 #define UEVENT_GROUP_KERNEL 1
 
+// a uevent record is a few hundred bytes of key=value, dump at most this much
+#define UEVENT_DUMP_MAX 1024U
+
 static struct dchannel ch_uevent;
+
+/* runs on a worker. the record is still the raw kernel buffer that the epoll
+ * thread handed over: turning the NUL separated list into one readable line is
+ * a handler job, the event loop keeps doing nothing but read and post */
+static int ch_uevent_input_handler(const struct dcomp *comp, unsigned int srcid,
+    unsigned int data_size, const char *data)
+{
+    char buf[UEVENT_DUMP_MAX];
+    unsigned int keep = 0;
+
+    // nothing ever answers a uevent, so the self post carries no source to use
+    UNUSED(srcid);
+
+    if (unlikely(data == NULL || data_size == 0))
+    {
+        derror("[%s] empty uevent message\n", comp->name);
+        return Fail;
+    }
+
+    keep = data_size < sizeof(buf) - 1 ? data_size : sizeof(buf) - 1;
+
+    // uevent delivers NUL separated key=value pairs
+    for (unsigned int i = 0; i < keep; i++)
+    {
+        buf[i] = (data[i] == '\0') ? ' ' : data[i];
+    }
+    buf[keep] = '\0';
+
+    dprint("[%s] uevent{%s\b}%s\n", comp->name, buf, keep < data_size ? " ..." : "");
+
+    return Success;
+}
+
+static const struct msg_handler uevent_handlers[] = {
+    { .name = "input", .msgid = MSGID_INPUT_UEVENT, .func = ch_uevent_input_handler },
+};
 
 static int ch_uevent_read_from_out(struct dchannel *chnl)
 {
@@ -73,7 +111,11 @@ static int ch_uevent_read_from_out(struct dchannel *chnl)
             continue;
         }
 
-        if (unlikely(task_enqueue_by_id(chnl->comp.dcompid, ModDispatcherId,
+        /* post to our own mailbox instead of decoding in place: the event loop
+         * stays read-and-post only and the decode runs on a worker. this is the
+         * same hop the dispatcher used to serve, it just no longer leaves this
+         * file, and the source id is ourselves because nothing replies */
+        if (unlikely(task_enqueue_by_id(chnl->comp.dcompid, chnl->comp.dcompid,
                 MSGID_INPUT_UEVENT, (unsigned int)len, buf) != Success))
         {
             derror("[%s] task queue rejected a uevent of %zd bytes\n",
@@ -96,6 +138,10 @@ static void ch_uevent_hangup(struct dchannel *chnl)
         chnl->fd = -1;
     }
 
+    // the component is out of the id table now, so anything still parked in its
+    // mailbox can never be delivered and would hold its pool slot for good
+    worker_comp_purge(&chnl->comp);
+
     return ;
 }
 
@@ -110,7 +156,7 @@ static int ch_uevent_init(void)
     ch_uevent.fd = -1;
 
     dcomp_init(&ch_uevent.comp, ChUeventName, ChUeventId);
-    dcomp_set_handlers(&ch_uevent.comp, 0, NULL);
+    dcomp_set_handlers(&ch_uevent.comp, ARRAY_SIZE(uevent_handlers), uevent_handlers);
     ch_uevent.read_from_out = ch_uevent_read_from_out;
     ch_uevent.on_hangup = ch_uevent_hangup;
 

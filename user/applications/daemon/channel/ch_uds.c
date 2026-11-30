@@ -21,7 +21,7 @@
 #include "core/dchannel.h"
 #include "core/dworker.h"
 #include "core/dfuncalls.h"
-#include "dispatcher/ddispatcher.h"
+#include "channel/sock_proto.h"
 
 #define UDS_RECV_BATCH 4U
 
@@ -55,7 +55,21 @@ static int ch_uds_response_handler(const struct dcomp *self, unsigned int srcid,
     return uds_client_send(client, data, data_size);
 }
 
+/* the request was posted to this component by the read path, so it is decoded
+ * here on a worker instead of in the event loop. the answer has to come back
+ * through this very component too: it is the only one holding the socket of
+ * that client, which is why our own id doubles as the reply address */
+static int ch_uds_input_handler(const struct dcomp *self, unsigned int srcid,
+    unsigned int data_size, const char *data)
+{
+    UNUSED(srcid);
+
+    return sock_proto_handle_input(self->dcompid, MSGID_UDS_RESPONSE,
+        data_size, data);
+}
+
 static const struct msg_handler client_handlers[] = {
+    { .name = "input", .msgid = MSGID_INPUT_SOCKET, .func = ch_uds_input_handler },
     { .name = "response", .msgid = MSGID_UDS_RESPONSE, .func = ch_uds_response_handler },
 };
 
@@ -161,8 +175,11 @@ static void ch_uds_client_hangup(struct dchannel *ch)
 static void ch_uds_forward(struct uds_client *client, const char *data,
     unsigned int len)
 {
-    if (unlikely(task_enqueue_by_id(client->ch.comp.dcompid, ModDispatcherId,
-        MSGID_INPUT_SOCKET, len, data) != Success))
+    /* post to our own mailbox instead of decoding in place: the event loop
+     * stays read-and-post only and the json parse runs on a worker. the source
+     * is ourselves because that is where the answer has to be delivered */
+    if (unlikely(task_enqueue_by_id(client->ch.comp.dcompid,
+        client->ch.comp.dcompid, MSGID_INPUT_SOCKET, len, data) != Success))
     {
         derror("uds client request of %u bytes dropped, queue is full\n", len);
         ch_uds_reply_error(client, "task queue full");

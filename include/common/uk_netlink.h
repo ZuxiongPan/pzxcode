@@ -22,7 +22,7 @@ enum uk_nlattr {
 };
 #define NLATTR_MAX (__NLATTR_MAX - 1)
 
-#define USER_DISPATCHER_MODNAME "module.dispatcher"
+#define USER_TEST_MODNAME "module.test"
 #define USER_MEMBLK_MODNAME "module.memblk"
 
 #endif

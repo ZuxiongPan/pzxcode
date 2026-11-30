@@ -3,7 +3,6 @@ include compile_cfg
 DAEMON_DIR := .
 CORE_DIR := core
 CHANNEL_DIR := channel
-DISPATCHER_DIR := dispatcher
 INIT_DIR := init
 LIB_DIR := lib
 MODULE_DIR := module
@@ -17,14 +16,13 @@ obj-y += $(CHANNEL_DIR)/ch_timer.o
 obj-y += $(CHANNEL_DIR)/ch_uds.o
 obj-y += $(CHANNEL_DIR)/ch_uevent.o
 
+# json command protocol shared by the socket channels, uds now, tcp later
+obj-y += $(CHANNEL_DIR)/sock_proto.o
+
 obj-y += $(CORE_DIR)/dchannel.o
 obj-y += $(CORE_DIR)/dcontext.o
 obj-y += $(CORE_DIR)/dworker.o
 obj-y += $(CORE_DIR)/dsync.o
-
-obj-y += $(DISPATCHER_DIR)/dispatcher.o
-obj-y += $(DISPATCHER_DIR)/proto_netlink.o
-obj-y += $(DISPATCHER_DIR)/proto_socket.o
 
 obj-y += $(INIT_DIR)/fix_comp.o
 obj-y += $(INIT_DIR)/main.o

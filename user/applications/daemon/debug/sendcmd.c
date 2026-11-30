@@ -11,6 +11,7 @@
 
 #include "dconf.h"
 #include "dcomp_info.h"
+#include "channel/sock_proto.h"
 
 #define IO_TIMEOUT_SEC  3
 #define REQ_MAX         LINUX_PAGE_SIZE
@@ -253,11 +254,12 @@ static int cmp_double(const void *a, const void *b)
 static void usage(const char *me)
 {
     fprintf(stderr,
-        "usage: %s [-r] [-d command | -t target -c command]\n"
+        "usage: %s [-d] [-r] [-t target -c command]\n"
         "          [-n count] [-p window] [-s bytes] [-q]\n"
         "  -r            wait for the reply (implied by -n > 1)\n"
-        "  -d  <command> shorthand for -t module.dispatcher -c <command>\n"
-        "  -t  <target>  target component name (default module.dispatcher)\n"
+        "  -d            dump the daemon status, answered on the receiving\n"
+        "                socket channel without being routed\n"
+        "  -t  <target>  target component name (default 'debug')\n"
         "  -c  <command> command string sent to the target\n"
         "  -n  <count>   total requests, batch mode prints a summary (default 1)\n"
         "  -p  <window>  requests kept in flight per connection (default 1)\n"
@@ -490,7 +492,7 @@ int main(int argc, char **argv)
 {
     struct opt opt = {
         .count = 1, .window = 1, .pad = 0, .quiet = false, .wait = false,
-        .target = ModDispatcherName, .cmd = NULL
+        .target = SOCK_PROTO_DEBUG_TARGET, .cmd = NULL
     };
     int ch = 0;
     int fd = -1;
@@ -498,7 +500,7 @@ int main(int argc, char **argv)
     char req[REQ_MAX];
     char rbuf[REQ_MAX + 1];
 
-    while ((ch = getopt(argc, argv, "rd:t:c:n:p:s:qh")) != -1)
+    while ((ch = getopt(argc, argv, "rdt:c:n:p:s:qh")) != -1)
     {
         switch (ch)
         {
@@ -506,9 +508,8 @@ int main(int argc, char **argv)
             opt.wait = true;
             break;
         case 'd':
-            // shorthand: talk to the dispatcher without spelling its name
-            opt.target = ModDispatcherName;
-            opt.cmd = optarg;
+            // ask the receiving channel to dump the daemon status, no route
+            opt.target = SOCK_PROTO_DEBUG_TARGET;
             break;
         case 't':
             opt.target = optarg;

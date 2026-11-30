@@ -35,7 +35,7 @@ static struct dcomp testmod;
 static unsigned int test_last_size;
 static unsigned int test_total;
 
-static int msg_test_input_handler(const struct dcomp *comp, unsigned int srcid,
+static int msg_test_input_sock_handler(const struct dcomp *comp, unsigned int srcid,
     unsigned int data_size, const char *data)
 {
     char reply[96];
@@ -100,9 +100,25 @@ static int msg_test_input_handler(const struct dcomp *comp, unsigned int srcid,
     return Success;
 }
 
+static int msg_test_input_genl_handler(const struct dcomp *comp, unsigned int srcid,
+    unsigned int data_size, const char *data)
+{
+    UNUSED(comp);
+    UNUSED(srcid);
+    UNUSED(data_size);
+    UNUSED(data);
+
+    if (NULL != data && data_size > 0)
+    {
+        dprint("genl request: %s\n", data);
+    }
+
+    return Success;
+}
+
 static const struct msg_handler handlers[] = {
-    { .name = "socket_input", .msgid = MSGID_INPUT_SOCKET,
-      .func = msg_test_input_handler },
+    { .name = "socket_input", .msgid = MSGID_INPUT_SOCKET, .func = msg_test_input_sock_handler },
+    { .name = "genl_input", .msgid = MSGID_GENL_ACT_TEST, .func = msg_test_input_genl_handler },
 };
 
 static int testmod_init(void)
