@@ -13,6 +13,11 @@
 #define WORKER_MAXNUM 4
 #define MONITOR_INTERVAL_SEC 3  // 3s interval
 
+// a mailbox holds the tasks that arrived while its component was busy. they
+// keep their pool slot reserved, so an unbounded depth lets one slow component
+// starve the shared pool and make unrelated components fail to enqueue too
+#define COMP_MAILBOX_MAXCNT 32U
+
 #define ONCE_DTIMER_MAXCNT 128
 
 #define LINUX_PAGE_SIZE 4096U

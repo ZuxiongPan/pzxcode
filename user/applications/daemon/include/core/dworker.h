@@ -8,6 +8,8 @@
 
 #include "dconf.h"
 
+struct dcomp;
+
 #define SMALL_POOL_SLOT_SIZE 256U
 #define MEDIUM_POOL_SLOT_SIZE 1024U
 #define LARGE_POOL_SLOT_SIZE 4096U
@@ -58,7 +60,8 @@ struct dtask_queue {
     struct dtask_pool pools[PoolMax]; // small:medium:large pool
     struct dtask *head;   // the first task will be dealt
     struct dtask *tail;     // the last task will be dealt
-    unsigned int count; // current task count in queue
+    unsigned int count; // task count on the ready list, mailboxes excluded
+    unsigned int mb_pending; // task count parked in component mailboxes
     unsigned int total; // the total enqueue task count
     unsigned int drop;  // the dropped task count
     pthread_mutex_t lock;
@@ -83,7 +86,7 @@ struct dworker_mgr {
     struct dworker workers[WORKER_MAXNUM];
     // for monitoring workers, there will add saving feature when workers are all blocked
     struct dworker monitor;
-    atomic_uchar busy;
+    atomic_uchar busy_cnt;
 };
 
 int worker_mgr_init(void);
@@ -95,6 +98,15 @@ int task_enqueue_by_id(unsigned int srcid, unsigned int dstid, unsigned int msgi
 int task_enqueue_by_name(unsigned int srcid, const char *dst_name, unsigned int msgid,
     unsigned int data_size, const char *data);
 unsigned int worker_total(void);
+
+// true when no worker owns the component and nothing is parked in its mailbox.
+// a component slot may only be reinitialised for a new owner while it is idle,
+// otherwise the previous owner's handler and the new one would run at once
+bool worker_comp_idle(const struct dcomp *comp);
+// drop whatever is parked in the mailbox and release the pool slots. called
+// when a component is about to be reused by a different owner: those tasks can
+// no longer be delivered and nobody would ever recycle their slots
+void worker_comp_purge(struct dcomp *comp);
 
 void dworker_info(void);
 

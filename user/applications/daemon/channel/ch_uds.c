@@ -139,7 +139,15 @@ static void ch_uds_client_release(struct uds_client *client)
     pthread_mutex_unlock(&client->lock);
 
     client->used = false;
-    lnode_init(&client->ch.comp.id_node);
+    // unlink from the id table instead of merely re-initialising the node:
+    // lnode_init() leaves a self-loop while the bucket still points at it,
+    // and every later lookup hashing to that bucket would spin forever
+    dcomp_record_del(&client->ch.comp);
+    // the component is out of the id table, so nothing can route to it any
+    // more. whatever is still parked in its mailbox will never be delivered
+    // and would keep its pool slot reserved until this slot is reused, so
+    // reclaim it here: the one who creates the garbage is the one who cleans
+    worker_comp_purge(&client->ch.comp);
 
     dprint("uds client released\n");
     return ;
@@ -222,7 +230,17 @@ static int ch_uds_client_setup(struct uds_client *client, int fd)
 {
     int ret = Success;
 
-    dcomp_init(&client->ch.comp, ChUnixDomainSocketClientName, DCOMPID_RESERVED);
+    if (unlikely(dcomp_init(&client->ch.comp, ChUnixDomainSocketClientName,
+        DCOMPID_RESERVED) != Success))
+    {
+        // the slot looked idle when it was picked, yet it came back owned by
+        // a worker: never hand a component in that state to the scheduler
+        derror("uds client slot[%ld] is busy, connection rejected\n",
+            client - clients);
+        client->used = false;
+        close(fd);
+        return Fail;
+    }
     dcomp_set_handlers(&client->ch.comp, ARRAY_SIZE(client_handlers), client_handlers);
     client->ch.read_from_out = ch_uds_client_read_from_out;
     client->ch.on_hangup = ch_uds_client_hangup;
@@ -250,7 +268,9 @@ static struct uds_client *ch_uds_client_alloc(void)
     struct uds_client *client = NULL;
     for (unsigned int i = 0; i < CLIENT_MAXNUM; i++)
     {
-        if (!clients[i].used)
+        // never hand out a slot whose previous owner still has a handler
+        // running or tasks parked in its mailbox
+        if (!clients[i].used && worker_comp_idle(&clients[i].ch.comp))
         {
             clients[i].used = true;
             client = &clients[i];

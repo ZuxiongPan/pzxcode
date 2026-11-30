@@ -187,12 +187,34 @@ static inline unsigned int str_to_key(const char *str)
     return key;
 }
 
-void dcomp_init(struct dcomp *comp, const char *name, unsigned int id)
+int dcomp_init(struct dcomp *comp, const char *name, unsigned int id)
 {
     if (comp == NULL || name == NULL)
     {
         derror("component/name is invalid\n");
-        return ;
+        return Fail;
+    }
+
+    // the owner's release() is supposed to drain the mailbox before it unlinks
+    // the component from the id table. anything still parked here means that
+    // step was skipped: report it under the OLD name, then reclaim as a last
+    // resort. silently reclaiming would hide the bug until the pool runs dry
+    if (comp->mb_head != NULL)
+    {
+        derror("component[%s] reused with %u tasks still parked\n",
+            comp->name != NULL ? comp->name : "?", comp->mb_count);
+        worker_comp_purge(comp);
+    }
+
+    // a task a worker already claimed has left the mailbox, so the purge above
+    // cannot reach it. refuse the reuse instead of resetting underneath it:
+    // losing this slot until that worker returns beats letting a second worker
+    // in and breaking one-handler-at-a-time
+    if (comp->busy)
+    {
+        derror("component[%s] reinitialised while busy, slot refused\n",
+            comp->name != NULL ? comp->name : "?");
+        return Fail;
     }
 
     if (id == DCOMPID_RESERVED)
@@ -210,7 +232,26 @@ void dcomp_init(struct dcomp *comp, const char *name, unsigned int id)
         derror("component id space exhausted, name[%s]\n", name);
     }
     comp->name = name;
+
+    // no lock here, and two separate reasons make that safe:
+    // 1. a fresh component is built before dcomp_record_add(), so no worker can
+    //    find it yet and nobody outside this thread holds the pointer
+    // 2. a reused slot must have been unlinked (dcomp_record_del) by its owner
+    //    and pre-screened with worker_comp_idle(), so the only field another
+    //    thread can still be touching is busy, and it does so exactly once, on
+    //    the way out of a handler that has already returned
+    // note that "not in the id table" only shields the discovery path, not
+    // ownership: it stops new claims, it does not retract a pointer a worker
+    // already holds. the day a second reuser appears without those two
+    // guarantees, replace this with a locked verify-and-reset instead of
+    // relying on the contract
+    comp->mb_head = NULL;
+    comp->mb_tail = NULL;
+    comp->mb_count = 0;
+    comp->busy = false;
     lnode_init(&comp->id_node);
+
+    return Success;
 }
 
 int dcomp_record_add(struct dcomp *comp)

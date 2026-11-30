@@ -112,6 +112,117 @@ static inline void process_task(struct dtask *task)
     return ;
 }
 
+// park a task on a component mailbox. caller must hold the queue lock.
+// ownership does not move: the pool bit stays set, only the link changes, so
+// the payload is still valid in place while it waits
+static inline bool mb_push(struct dcomp *comp, struct dtask *task)
+{
+    struct dtask_queue *q = &worker_mgr.queue;
+
+    if (unlikely(comp->mb_count >= COMP_MAILBOX_MAXCNT))
+    {
+        // the depth is capped because parked tasks keep their slot reserved:
+        // an unbounded mailbox would starve the shared pool for everybody
+        q->drop++;
+        derror("comp[%s] mailbox full, dropping msgid[0x%x]\n",
+            comp->name, task->msgid);
+        return false;
+    }
+
+    task->next = NULL;
+    if (comp->mb_head == NULL)
+    {
+        comp->mb_head = task;
+    }
+    else
+    {
+        comp->mb_tail->next = task;
+    }
+    comp->mb_tail = task;
+    comp->mb_count++;
+    q->mb_pending++;
+
+    if (unlikely(comp->mb_count == COMP_MAILBOX_MAXCNT))
+    {
+        demerg("comp[%s] mailbox depth reached the limit %u\n",
+            comp->name, COMP_MAILBOX_MAXCNT);
+    }
+
+    return true;
+}
+
+// take the oldest parked task off a component mailbox. caller must hold the
+// queue lock. the pool bit is untouched, only the link is dropped
+static inline struct dtask* mb_pop(struct dcomp *comp)
+{
+    struct dtask *task = comp->mb_head;
+
+    if (task != NULL)
+    {
+        comp->mb_head = task->next;
+        task->next = NULL;
+        if (comp->mb_head == NULL)
+        {
+            comp->mb_tail = NULL;
+        }
+        comp->mb_count--;
+        worker_mgr.queue.mb_pending--;
+    }
+
+    return task;
+}
+
+bool worker_comp_idle(const struct dcomp *comp)
+{
+    struct dtask_queue *q = &worker_mgr.queue;
+    bool idle = false;
+
+    if (comp == NULL || !worker_mgr.initialized)
+    {
+        return false;
+    }
+
+    pthread_mutex_lock(&q->lock);
+    idle = (!comp->busy && comp->mb_head == NULL);
+    pthread_mutex_unlock(&q->lock);
+
+    return idle;
+}
+
+void worker_comp_purge(struct dcomp *comp)
+{
+    struct dtask_queue *q = &worker_mgr.queue;
+    unsigned int dropped = 0;
+
+    if (comp == NULL || !worker_mgr.initialized)
+    {
+        return ;
+    }
+
+    pthread_mutex_lock(&q->lock);
+    while (comp->mb_head != NULL)
+    {
+        struct dtask *task = mb_pop(comp);
+        int poolid = pool_select(task->data_size);
+
+        if (likely(poolid != PoolMax))
+        {
+            recycle_slot(poolid, task->slot_idx);
+        }
+        dropped++;
+    }
+    q->drop += dropped;
+    pthread_mutex_unlock(&q->lock);
+
+    if (dropped != 0)
+    {
+        demerg("component[%s] reused with %u undelivered tasks, dropped\n",
+            comp->name == NULL ? "no name" : comp->name, dropped);
+    }
+
+    return ;
+}
+
 static void* worker_thread(void *arg)
 {
     UNUSED(arg);
@@ -121,6 +232,8 @@ static void* worker_thread(void *arg)
 
     while (true)
     {
+        struct dcomp *comp = NULL;
+
         pthread_mutex_lock(&queue->lock);
         if (!atomic_load(&ctx->status) || atomic_load(&worker_mgr.stop))
         {
@@ -143,41 +256,101 @@ static void* worker_thread(void *arg)
             continue;
         }
 
-        atomic_fetch_add(&worker_mgr.busy, 1);
         task = queue->head;
         queue->head = task->next;
+        // the link must be cleared here: the field is reused to chain the task
+        // into a mailbox below, a stale next would splice the ready queue in
+        task->next = NULL;
         if (queue->head == NULL)
         {
             queue->tail = NULL;
         }
         queue->count--;
+
+        // lock order is queue->lock -> id_tb.rwlock, and dcomp_record_add/del
+        // never take queue->lock back, so this nesting cannot deadlock.
+        // const is dropped because the scheduler state below lives in dcomp
+        // itself; the object is a mutable static, const only told handlers to
+        // keep their hands off it
+        comp = (struct dcomp *) find_dcomp_by_id(task->dstid);
+
+        if (comp != NULL && comp->busy)
+        {
+            // somebody already owns this component: park the task in its
+            // mailbox and go fetch the next ready one. the owner will pick it
+            // up by itself once the current handler returns
+            if (!mb_push(comp, task))
+            {
+                int poolid = pool_select(task->data_size);
+
+                if (likely(poolid != PoolMax))
+                {
+                    recycle_slot(poolid, task->slot_idx);
+                }
+            }
+            pthread_mutex_unlock(&queue->lock);
+            continue;
+        }
+
+        if (comp != NULL)
+        {
+            comp->busy = true;
+        }
+        atomic_fetch_add(&worker_mgr.busy_cnt, 1);
         pthread_mutex_unlock(&queue->lock);
 
-        // the slot keeps its bitmap bit set for the whole callback, so
-        // alloc_task() can never hand it out again and the payload stays valid
-        // in place - this is what makes the copy the old version needed obsolete
-        unsigned int slot_idx = task->slot_idx;
-        int poolid = pool_select(task->data_size);
-
-        process_task(task);
-
-        // recycle only once the callback returned: recycling first would let the
-        // next enqueue allocate this slot and overwrite what the handler reads.
-        // the header is not read below, a handler must not have to be trusted
-        // with keeping it intact
-        pthread_mutex_lock(&queue->lock);
-        if (unlikely(poolid == PoolMax))
+        // the component is mine from here: run it to completion, draining its
+        // mailbox before the token goes back. this is what turns "no ordering
+        // guarantee" into "one component is strictly fifo", and it is also why
+        // a handler never needs a lock against its own siblings
+        for (;;)
         {
-            // unreachable: task_submit() never allocates a slot for such a size
-            derror("task slot cannot be mapped back to a pool\n");
-        }
-        else
-        {
-            recycle_slot(poolid, slot_idx);
-        }
-        pthread_mutex_unlock(&queue->lock);
+            // the slot keeps its bitmap bit set for the whole callback, so
+            // alloc_task() can never hand it out again and the payload stays
+            // valid in place - this is what makes the copy the old version
+            // needed obsolete
+            unsigned int slot_idx = task->slot_idx;
+            int poolid = pool_select(task->data_size);
 
-        atomic_fetch_sub(&worker_mgr.busy, 1);
+            process_task(task);
+
+            // recycle only once the callback returned: recycling first would
+            // let the next enqueue allocate this slot and overwrite what the
+            // handler reads. the header is not read below, a handler must not
+            // have to be trusted with keeping it intact
+            pthread_mutex_lock(&queue->lock);
+            if (unlikely(poolid == PoolMax))
+            {
+                // unreachable: task_submit() never allocates a slot for such a size
+                derror("task slot cannot be mapped back to a pool\n");
+            }
+            else
+            {
+                recycle_slot(poolid, slot_idx);
+            }
+
+            // hand over to the next parked task without releasing the token,
+            // which is the whole point: the next one starts in order, in this
+            // same context, and no other worker can jump in between
+            if (comp != NULL && comp->mb_head != NULL)
+            {
+                task = mb_pop(comp);
+                pthread_mutex_unlock(&queue->lock);
+                continue;
+            }
+
+            // mailbox is empty, the component is free again. the check and the
+            // clear share the lock, so no push can slip in between and leave a
+            // task stranded with busy already false
+            if (comp != NULL)
+            {
+                comp->busy = false;
+            }
+            pthread_mutex_unlock(&queue->lock);
+            break;
+        }
+
+        atomic_fetch_sub(&worker_mgr.busy_cnt, 1);
     }
 
     return NULL;
@@ -206,7 +379,9 @@ static void* monitor_thread(void *arg)
         pthread_mutex_unlock(&worker_mgr.monitor_lock);
 
         pthread_mutex_lock(&queue->lock);
-        unsigned int pending = queue->count;
+        // pending means work that is neither running nor finished: both the
+        // ready list and the mailboxes hold such tasks
+        unsigned int pending = queue->count + queue->mb_pending;
         pthread_mutex_unlock(&queue->lock);
 
         if (!atomic_load(&ctx->status) || atomic_load(&worker_mgr.stop))
@@ -214,7 +389,7 @@ static void* monitor_thread(void *arg)
             break;
         }
 
-        if (atomic_load(&worker_mgr.busy) == real_workers)
+        if (atomic_load(&worker_mgr.busy_cnt) == real_workers)
         {
             demerg("monitor: all %u workers busy, %u tasks pending\n",
                     real_workers, pending);
@@ -232,6 +407,7 @@ static void task_queue_init(struct dtask_queue *q)
     q->head = NULL;
     q->tail = NULL;
     q->count = 0;
+    q->mb_pending = 0;
     q->total = 0;
     q->drop = 0;
 
@@ -282,7 +458,7 @@ int worker_mgr_init(void)
     }
 
     task_queue_init(&worker_mgr.queue);
-    atomic_init(&worker_mgr.busy, 0);
+    atomic_init(&worker_mgr.busy_cnt, 0);
     worker_mgr.initialized = true;
 
     for (int i = 0; i < WORKER_MAXNUM; i++)
@@ -375,7 +551,15 @@ void worker_mgr_destroy(void)
     worker_mgr_stop();
 
     pthread_mutex_lock(&worker_mgr.queue.lock);
+    // parked tasks are about to be freed together with taskmem. that is not a
+    // use-after-free, but it is a silent message loss, so say it out loud
+    if (worker_mgr.queue.mb_pending != 0)
+    {
+        demerg("destroy drops %u tasks still parked in component mailboxes\n",
+            worker_mgr.queue.mb_pending);
+    }
     worker_mgr.queue.count = 0;
+    worker_mgr.queue.mb_pending = 0;
     worker_mgr.queue.head = NULL;
     worker_mgr.queue.tail = NULL;
     pthread_mutex_unlock(&worker_mgr.queue.lock);
@@ -508,10 +692,10 @@ void dworker_info(void)
     struct dtask_queue *q = &worker_mgr.queue;
 
     bytes += snprintf(buf + bytes, sizeof(buf) - bytes, "----------[Worker]----------\nactive %u\tbusy %u\n",
-        real_workers, atomic_load(&worker_mgr.busy));
+        real_workers, atomic_load(&worker_mgr.busy_cnt));
     pthread_mutex_lock(&q->lock);
-    bytes += snprintf(buf + bytes, sizeof(buf) - bytes, "total %u\tcount %u\tdrop %u\n",
-        q->total, q->count, q->drop);
+    bytes += snprintf(buf + bytes, sizeof(buf) - bytes, "total %u\tcount %u\tmailbox %u\tdrop %u\n",
+        q->total, q->count, q->mb_pending, q->drop);
     for (int i = SmallPool; i < PoolMax; i++)
     {
         bytes += snprintf(buf + bytes, sizeof(buf) - bytes, "pool %d bitmap\n", i);

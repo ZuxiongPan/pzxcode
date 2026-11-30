@@ -17,6 +17,7 @@ static const struct fix_dcomp_info infos[] = {
     {ModDispatcherId, ModDispatcherName},
     {ModSignalId, ModSignalName},
     {ModMemblkId, ModMemblkName},
+    {ModTestId, ModTestName},
 };
 
 unsigned int find_fix_dcompid(const char *name)

@@ -35,6 +35,9 @@ obj-y += $(LIB_DIR)/util.o
 obj-y += $(MODULE_DIR)/mod_signal.o
 obj-y += $(MODULE_DIR)/mod_memblk.o
 
+# benchmark target for sendcmd -n, never part of a product image
+obj-$(CONFIG_DAEMON_TEST) += $(MODULE_DIR)/mod_test.o
+
 # code for qemu-virt board
 obj-$(QEMU_VIRT) += $(VIRTBD_DIR)/mod_upgrade.o
 

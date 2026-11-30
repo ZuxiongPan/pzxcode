@@ -35,6 +35,9 @@
 #define ModMemblkId (DCOMPID_MODULE_START + 2U)
 #define ModMemblkName "module.memblk"
 
+#define ModTestId (DCOMPID_MODULE_START + 3U)
+#define ModTestName "module.test"
+
 
 // this is dynamic component, id is not fixed
 #define ChUnixDomainSocketClientName "channel.uds.client"
