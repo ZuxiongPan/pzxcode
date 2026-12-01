@@ -17,9 +17,7 @@
 // keep their pool slot reserved, so an unbounded depth lets one slow component
 // starve the shared pool and make unrelated components fail to enqueue too
 #define COMP_MAILBOX_MAXCNT 32U
-
 #define ONCE_DTIMER_MAXCNT 128
-
 #define LINUX_PAGE_SIZE 4096U
 
 // UNIX_PATH_MAX in linux is 108 

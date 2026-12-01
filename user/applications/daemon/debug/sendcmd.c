@@ -1,27 +1,3 @@
-/*
- * sendcmd -- drive the daemon over its unix domain socket.
- *
- * Two jobs on one connection:
- *
- *   debug (-d): hand a single command to the debug target. "info" makes the
- *               daemon dump its runtime status on its own stdout, any other
- *               string is printed verbatim by the daemon. That is the cheapest
- *               way to see that a request arrived and what it carried.
- *
- *   load  (-n): send <count> packets over one connection, each carrying a
- *               fresh random payload of -s bytes, optionally paced by -T.
- *
- * -r decides whether the reply is printed. A load run does not need it, and
- * every read is a syscall this tool would otherwise charge to the measurement,
- * so it stays off by default. Replies are still collected, never ignored: in a
- * load run the socket has to be drained or the daemon blocks on its send and
- * the run throttles itself (see run_batch()), and a single call waits for its
- * ack because the daemon drops a request whose socket closed first (see
- * run_once()).
- *
- * Wire format, one SEQPACKET record per request:
- *   {"target":"<name>","command":"<cmd>"[,"pad":"<random>"]}
- */
 #include <errno.h>
 #include <limits.h>
 #include <stddef.h>

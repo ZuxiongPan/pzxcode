@@ -64,13 +64,13 @@ static int ch_uds_input_handler(const struct dcomp *self, unsigned int srcid,
 {
     UNUSED(srcid);
 
-    return sock_proto_handle_input(self->dcompid, MSGID_UDS_RESPONSE,
+    return sock_proto_handle_input(self->dcompid, MSGID_SOCKET_RESPONSE,
         data_size, data);
 }
 
 static const struct msg_handler client_handlers[] = {
     { .name = "input", .msgid = MSGID_INPUT_SOCKET, .func = ch_uds_input_handler },
-    { .name = "response", .msgid = MSGID_UDS_RESPONSE, .func = ch_uds_response_handler },
+    { .name = "response", .msgid = MSGID_SOCKET_RESPONSE, .func = ch_uds_response_handler },
 };
 
 static int uds_client_send(struct uds_client *client, const char *data,

@@ -259,7 +259,7 @@ static void uart_fpga_handle_payload(struct uart_fpga *fpga,
 
 		if (notify_temperature) {
 			dev_info(&fpga->serdev->dev,
-				 "FPGA temperature: %d C\n", temperature);
+				 "FPGA temperature: %d Celsius\n", temperature);
 			complete(&fpga->temperature_done);
 		}
 		return;

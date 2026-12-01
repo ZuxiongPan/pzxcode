@@ -15,84 +15,25 @@
 #include "core/dworker.h"
 #include "lib/cJSON.h"
 
-/*
- * module.test -- the routing target for `sendcmd -n`.
- *
- * It exists only so a benchmark has something to hit that is neither the
- * dispatcher nor a product module. By design it does almost nothing: it
- * answers every request with a pong carrying the payload size it received,
- * which is how a client confirms that -s actually reached the daemon.
- *
- * It deliberately does NOT log per request. A printf per packet costs more
- * than the packet itself (the serial console measured 3x slower than a log
- * file), so a per-request print would turn the benchmark into a measurement
- * of stdout. The size is reported once per distinct value instead, which is
- * enough to see a size sweep without flooding the console.
- */
-
 static struct dcomp testmod;
-
-// last size reported, so a sweep prints one line per distinct payload size
-static unsigned int test_last_size;
-static unsigned int test_total;
 
 static int msg_test_input_sock_handler(const struct dcomp *comp, unsigned int srcid,
     unsigned int data_size, const char *data)
 {
-    char reply[96];
-    unsigned int seq = 0;
-    int len = 0;
+    const char *reply = "{\"result\":\"received\"}";
+    static int total = 0;
 
     if (unlikely(data == NULL || data_size == 0))
     {
-        derror("test: empty request\n");
+        derror("socket receive an empty request\n");
         return -EINVAL;
     }
 
-    test_total++;
+    total++;
+    dprint("socket receive [%s], total %u\n", data, total);
 
-    if (data_size != test_last_size)
-    {
-        dprint("[%s] request size %u bytes\n", comp->name, data_size);
-        test_last_size = data_size;
-    }
-
-    // the record is length delimited and its pool slot still holds the tail of
-    // the previous task, so it is not nul terminated: parse by length
-    cJSON *root = cJSON_ParseWithLength(data, data_size);
-    if (root != NULL)
-    {
-        cJSON *cmd = cJSON_GetObjectItem(root, "command");
-
-        if (cmd != NULL && cmd->valuestring != NULL)
-        {
-            // "ping 42" -> 42; anything without digits stays seq 0
-            const char *p = cmd->valuestring;
-
-            while (*p != '\0' && (*p < '0' || *p > '9'))
-            {
-                p++;
-            }
-            if (*p != '\0')
-            {
-                seq = (unsigned int)strtoul(p, NULL, 10);
-            }
-        }
-        cJSON_Delete(root);
-    }
-
-    len = snprintf(reply, sizeof(reply),
-        "{\"result\":\"pong\",\"seq\":%u,\"recv\":%u}", seq, data_size);
-    if (unlikely(len < 0 || (size_t)len >= sizeof(reply)))
-    {
-        derror("test: reply does not fit\n");
-        return Fail;
-    }
-
-    // the request carried the uds client as srcid; it becomes our dstid so the
-    // reply reaches the socket that asked
-    if (unlikely(task_enqueue_by_id(comp->dcompid, srcid, MSGID_UDS_RESPONSE,
-        (unsigned int)len, reply) != Success))
+    if (unlikely(task_enqueue_by_id(comp->dcompid, srcid, MSGID_SOCKET_RESPONSE,
+        sizeof(reply), reply) != Success))
     {
         derror("test: reply enqueue failed\n");
         return Fail;
@@ -108,24 +49,27 @@ static int msg_test_input_genl_handler(const struct dcomp *comp, unsigned int sr
     UNUSED(srcid);
     static int cnt = 0;
 
-    if (NULL != data && data_size > 0)
+    if (unlikely(data == NULL || data_size == 0))
     {
-        char buf[data_size];
-        for (unsigned int i = 0; i < data_size; i++)
-        {
-            if (!isprint(data[i]))
-            {
-                buf[i] = '.';
-            }
-            else
-            {
-                buf[i] = data[i];
-            }
-        }
-        buf[data_size - 1] = '\0';
-        dprint("genl request: [%s], cnt %d\n", buf, cnt);
+        derror("genl receive an empty request\n");
+        return -EINVAL;
     }
+
+    char buf[data_size];
+    for (unsigned int i = 0; i < data_size; i++)
+    {
+        if (!isprint(data[i]))
+        {
+            buf[i] = '.';
+        }
+        else
+        {
+            buf[i] = data[i];
+        }
+    }
+    buf[data_size - 1] = '\0';
     cnt++;
+    dprint("genl receive [%s], cnt %d\n", buf, cnt);
 
     return Success;
 }
@@ -157,7 +101,7 @@ static int testmod_init(void)
 static void testmod_exit(void)
 {
     dcomp_record_del(&testmod);
-    dprint("[%s] exit, handled %u requests\n", testmod.name, test_total);
+    dprint("[%s] exit\n", testmod.name);
 
     return ;
 }

@@ -14,7 +14,7 @@
 #define MSGID_INPUT_UEVENT (MSGID_INPUT_START + 3)
 
 #define MSGID_RESPONSE_START (MSGID_INTERNAL | 0x00020000)
-#define MSGID_UDS_RESPONSE (MSGID_RESPONSE_START + 1)
+#define MSGID_SOCKET_RESPONSE (MSGID_RESPONSE_START + 1)
 
 // channel private messages: produced and consumed by the channel itself, they
 // are never forwarded to the dispatcher

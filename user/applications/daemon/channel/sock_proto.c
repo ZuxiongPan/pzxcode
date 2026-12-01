@@ -25,14 +25,12 @@ static void dump_status(void)
     return ;
 }
 
-static void reply_error(unsigned int dstid, unsigned int reply_msgid,
-    const char *reason)
+static void reply_error(unsigned int dstid, unsigned int reply_msgid, const char *reason)
 {
     char buf[160];
     int len = 0;
 
-    len = snprintf(buf, sizeof(buf), "{\"result\":\"error\",\"reason\":\"%s\"}",
-        reason);
+    len = snprintf(buf, sizeof(buf), "{\"result\":\"error\",\"reason\":\"%s\"}", reason);
     if (unlikely(len < 0 || (size_t)len >= sizeof(buf)))
     {
         derror("failed to format error reply\n");
@@ -48,9 +46,6 @@ static void reply_error(unsigned int dstid, unsigned int reply_msgid,
     return ;
 }
 
-/* the debug target answers too: without an ack a "-r" caller would sit in
- * front of the socket until it times out, and a benchmark could not tell a
- * request that was handled from one that was dropped */
 static void reply_ok(unsigned int dstid, unsigned int reply_msgid)
 {
     static const char ack[] = "{\"result\":\"ok\"}";
@@ -64,29 +59,11 @@ static void reply_ok(unsigned int dstid, unsigned int reply_msgid)
     return ;
 }
 
-static bool comp_accepts_socket_input(const struct dcomp *comp)
-{
-    if (comp->dcompid >= DCOMPID_DYNAMIC_START)
-    {
-        return false;
-    }
-
-    for (unsigned int i = 0; i < comp->handle_num; i++)
-    {
-        if (comp->handlers[i].msgid == MSGID_INPUT_SOCKET)
-        {
-            return true;
-        }
-    }
-
-    return false;
-}
-
 int sock_proto_handle_input(unsigned int srcid, unsigned int reply_msgid,
     unsigned int data_size, const char *data)
 {
     cJSON *root = NULL;
-    cJSON *obj = NULL;
+    cJSON *obj = NULL, *cmd = NULL;
     const char *target = NULL;
     const struct dcomp *dst = NULL;
 
@@ -116,30 +93,24 @@ int sock_proto_handle_input(unsigned int srcid, unsigned int reply_msgid,
     }
     target = obj->valuestring;
 
-    /* answered on this very component instead of being routed: the channel that
-     * received it already holds everything needed and nothing is forwarded.
-     * "info" dumps the runtime status into this process' stdout, any other
-     * command is printed as it came. That makes one call enough to check both
-     * the wiring and the payload a caller actually delivered */
+    cmd = cJSON_GetObjectItem(root, "command");
+    if (!cmd || !cJSON_IsString(cmd) || cmd->valuestring == NULL)
+    {
+        derror("missing command field for target[%s]\n", target);
+        cJSON_Delete(root);
+        reply_error(srcid, reply_msgid, "missing command");
+        return -EINVAL;
+    }
+
     if (strcmp(target, SOCK_PROTO_DEBUG_TARGET) == 0)
     {
-        cJSON *cmd = cJSON_GetObjectItem(root, "command");
-
-        if (cmd == NULL || !cJSON_IsString(cmd) || cmd->valuestring == NULL)
-        {
-            derror("missing command field for target[%s]\n", target);
-            cJSON_Delete(root);
-            reply_error(srcid, reply_msgid, "missing command");
-            return -EINVAL;
-        }
-
         if (strcmp(cmd->valuestring, "info") == 0)
         {
             dump_status();
         }
         else
         {
-            dprint("%s\n", cmd->valuestring);
+            dprint("unrealized debug command[%s]\n", cmd->valuestring);
         }
 
         cJSON_Delete(root);
@@ -151,7 +122,6 @@ int sock_proto_handle_input(unsigned int srcid, unsigned int reply_msgid,
      * ---- this layer only resolves the name, it never interprets the command
      * ---- of someone else's protocol */
     dst = find_dcomp_by_name(target);
-
     if (dst == NULL || dst->dcompid == DCOMPID_RESERVED)
     {
         derror("unknown target[%s], request dropped\n", target);
@@ -160,25 +130,15 @@ int sock_proto_handle_input(unsigned int srcid, unsigned int reply_msgid,
         return Fail;
     }
 
-    if (!comp_accepts_socket_input(dst))
+    if (unlikely(task_enqueue_by_id(srcid, dst->dcompid, MSGID_INPUT_SOCKET,
+        strlen(cmd->valuestring) + 1, cmd->valuestring) != Success))
     {
-        derror("target[%s] can not take socket input\n", target);
+        derror("route to[%s] failed, %u bytes dropped\n", dst->name, data_size);
+        reply_error(srcid, reply_msgid, "task queue full");
         cJSON_Delete(root);
-        reply_error(srcid, reply_msgid, "target not routable");
         return Fail;
     }
 
     cJSON_Delete(root);
-
-    /* srcid is passed through untouched: whoever answers needs it to reach the
-     * client that asked, that is the component this request came from */
-    if (unlikely(task_enqueue_by_id(srcid, dst->dcompid, MSGID_INPUT_SOCKET,
-        data_size, data) != Success))
-    {
-        derror("route to[%s] failed, %u bytes dropped\n", dst->name, data_size);
-        reply_error(srcid, reply_msgid, "target queue full");
-        return Fail;
-    }
-
     return Success;
 }
