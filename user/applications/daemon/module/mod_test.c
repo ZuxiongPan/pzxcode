@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdbool.h>
+#include <ctype.h>
 
 #include "dlog.h"
 #include "dconf.h"
@@ -105,13 +106,26 @@ static int msg_test_input_genl_handler(const struct dcomp *comp, unsigned int sr
 {
     UNUSED(comp);
     UNUSED(srcid);
-    UNUSED(data_size);
-    UNUSED(data);
+    static int cnt = 0;
 
     if (NULL != data && data_size > 0)
     {
-        dprint("genl request: %s\n", data);
+        char buf[data_size];
+        for (unsigned int i = 0; i < data_size; i++)
+        {
+            if (!isprint(data[i]))
+            {
+                buf[i] = '.';
+            }
+            else
+            {
+                buf[i] = data[i];
+            }
+        }
+        buf[data_size - 1] = '\0';
+        dprint("genl request: [%s], cnt %d\n", buf, cnt);
     }
+    cnt++;
 
     return Success;
 }

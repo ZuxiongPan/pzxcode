@@ -37,7 +37,6 @@ enum {
 };
 
 struct dtask {
-    unsigned int id; // task id
     unsigned int slot_idx;     // task index in pool memory
     struct dtask *next; // next task in queue
     // task info
@@ -73,20 +72,22 @@ struct dworker {
     bool valid;
 };
 
+struct monitor_worker {
+    pthread_t tid;
+    bool valid;
+    pthread_cond_t cond;
+    pthread_mutex_t lock;
+};
+
 struct dworker_mgr {
     bool initialized;
     bool stopped;
     atomic_bool stop;   // set before broadcasting, workers/monitor exit on it
     struct dtask_queue queue;
-    // dedicated condvar for the monitor thread, it must not share queue.cond:
-    // pthread_cond_signal() wakes exactly one waiter and the monitor could
-    // steal the wakeup that a worker was supposed to get
-    pthread_cond_t monitor_cond;
-    pthread_mutex_t monitor_lock;
     struct dworker workers[WORKER_MAXNUM];
-    // for monitoring workers, there will add saving feature when workers are all blocked
-    struct dworker monitor;
     atomic_uchar busy_cnt;
+    // for monitoring workers, there will add saving feature when workers are all blocked
+    struct monitor_worker monitor;
 };
 
 int worker_mgr_init(void);

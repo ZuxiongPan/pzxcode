@@ -55,13 +55,13 @@ static int msg_signal_handler(const struct dcomp *comp, uint32_t srcid,
                 code = child_exit_code(wstatus);
                 if (dsync_complete(SyncChild, (unsigned int)pid, code) != 0)
                 {
-                    dprint("child[%d] reaped, code[%d], no waiter\n", pid, code);
+                    ddebug("child[%d] reaped, code[%d], no waiter\n", pid, code);
                 }
             }
             break;
         }
         default:
-            derror("unknown signal %d\n", info->ssi_signo);
+            derror("unexpected signal %d\n", info->ssi_signo);
             break;
     }
 

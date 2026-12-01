@@ -98,7 +98,7 @@ EXPORT_SYMBOL(genl_async_send);
 #if NETLINK_TIMER_TEST
 static struct delayed_work timer_work;
 static int ticks = 0;
-static const int timeout = 1000;
+static const int timeout = 100;
 static bool running = false;
 static struct proc_dir_entry *genl_proc = NULL;
 
@@ -108,7 +108,15 @@ static void timer_work_func(struct work_struct *work)
     int len = 0, ret = 0;
 
     ticks++;
-    len = snprintf(payload, sizeof(payload), "ABCD ticks = %d wxyz", ticks);
+    if (ticks >= 1000 && READ_ONCE(running))
+    {
+        WRITE_ONCE(running, false);
+        cancel_delayed_work(&timer_work);
+        pr_info("timer_work_func: ticks = %d\n", ticks);
+        return;
+    }
+
+    len = snprintf(payload, sizeof(payload), "ABCD ticks=%d wxyz", ticks);
     ret = genl_async_send(USER_TEST_MODNAME, ACT_TEST, payload, len + 1);
     if (ret && ret != -ESRCH)
         pr_err("genl_async_send failed: ret = %d\n", ret);
@@ -122,6 +130,7 @@ static void timer_start(void)
     if (READ_ONCE(running))
         return;
 
+    ticks = 0;
     WRITE_ONCE(running, true);
     schedule_delayed_work(&timer_work, msecs_to_jiffies(timeout));
     pr_info("timer_start: timeout = %d\n", timeout);

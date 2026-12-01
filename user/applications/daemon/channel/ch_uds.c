@@ -119,7 +119,7 @@ static int ch_uds_reply_error(struct uds_client *client, const char *text)
     char buf[LINUX_PAGE_SIZE];
     int len = 0;
 
-    len = snprintf(buf, sizeof(buf), "armd: %s\n", text);
+    len = snprintf(buf, sizeof(buf), "error: %s\n", text);
     if (unlikely(len < 0))
     {
         return Fail;
@@ -216,7 +216,7 @@ static int ch_uds_client_read_from_out(struct dchannel *ch)
         }
         if (len == 0)
         {
-            dprint("uds client closed by peer\n");
+            ddebug("uds client closed by peer\n");
             ch_uds_client_release(client);
             return Success;
         }

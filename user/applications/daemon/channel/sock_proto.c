@@ -15,10 +15,6 @@
 #include "channel/sock_proto.h"
 #include "lib/cJSON.h"
 
-/* everything the daemon can say about itself. printed by the component that
- * received the request: with no dispatcher module left there is nothing to
- * forward a status query to, and nothing is sent back either, the dump ends up
- * on this process' stdout */
 static void dump_status(void)
 {
     dctx_info();
@@ -29,10 +25,6 @@ static void dump_status(void)
     return ;
 }
 
-/* answer the caller instead of printing to our own stdout: a client that waits
- * for a reply must never be left hanging just because the target was wrong.
- * the reply goes through the same component the request came from, so the
- * message id is the one that component subscribed to */
 static void reply_error(unsigned int dstid, unsigned int reply_msgid,
     const char *reason)
 {
@@ -56,11 +48,22 @@ static void reply_error(unsigned int dstid, unsigned int reply_msgid,
     return ;
 }
 
-/* a component only makes sense as a routing target if it consumes socket input,
- * and only if it is a fixed component. every uds (and later tcp) client is
- * registered as a dynamic component that carries this very handler, so letting
- * a request target one of them would re-enter the decoder on a component that
- * is already busy and keep posting to itself instead of ever converging */
+/* the debug target answers too: without an ack a "-r" caller would sit in
+ * front of the socket until it times out, and a benchmark could not tell a
+ * request that was handled from one that was dropped */
+static void reply_ok(unsigned int dstid, unsigned int reply_msgid)
+{
+    static const char ack[] = "{\"result\":\"ok\"}";
+
+    if (unlikely(task_enqueue_by_id(dstid, dstid, reply_msgid,
+        (unsigned int)(sizeof(ack) - 1), ack) != Success))
+    {
+        derror("failed to queue ack for[%u]\n", dstid);
+    }
+
+    return ;
+}
+
 static bool comp_accepts_socket_input(const struct dcomp *comp)
 {
     if (comp->dcompid >= DCOMPID_DYNAMIC_START)
@@ -114,12 +117,33 @@ int sock_proto_handle_input(unsigned int srcid, unsigned int reply_msgid,
     target = obj->valuestring;
 
     /* answered on this very component instead of being routed: the channel that
-     * received it already holds everything needed, and nothing goes back to the
-     * caller, the dump lands in this process' stdout */
+     * received it already holds everything needed and nothing is forwarded.
+     * "info" dumps the runtime status into this process' stdout, any other
+     * command is printed as it came. That makes one call enough to check both
+     * the wiring and the payload a caller actually delivered */
     if (strcmp(target, SOCK_PROTO_DEBUG_TARGET) == 0)
     {
-        dump_status();
+        cJSON *cmd = cJSON_GetObjectItem(root, "command");
+
+        if (cmd == NULL || !cJSON_IsString(cmd) || cmd->valuestring == NULL)
+        {
+            derror("missing command field for target[%s]\n", target);
+            cJSON_Delete(root);
+            reply_error(srcid, reply_msgid, "missing command");
+            return -EINVAL;
+        }
+
+        if (strcmp(cmd->valuestring, "info") == 0)
+        {
+            dump_status();
+        }
+        else
+        {
+            dprint("%s\n", cmd->valuestring);
+        }
+
         cJSON_Delete(root);
+        reply_ok(srcid, reply_msgid);
         return Success;
     }
 

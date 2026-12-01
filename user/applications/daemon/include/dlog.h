@@ -12,11 +12,11 @@
 #define earlylog(fmt, ...) printf("[%s@%d]-early# " fmt, __FILE__, __LINE__, ##__VA_ARGS__)
 #else
 #define ddebug(fmt, ...)
-#define dprint(fmt, ...)
+#define dprint(fmt, ...) printf("[%s@%d]-log# " fmt, __FILE__, __LINE__, ##__VA_ARGS__)
 #define derror(fmt, ...) printf("[%s@%d]-error# " fmt, __FILE__, __LINE__, ##__VA_ARGS__)
 #define demerg(fmt, ...) printf("[%s@%d]-emerg# " fmt, __FILE__, __LINE__, ##__VA_ARGS__)
 #define rawlog(fmt, ...)
-#define earlylog(fmt, ...)
+#define earlylog(fmt, ...) printf("[%s@%d]-early# " fmt, __FILE__, __LINE__, ##__VA_ARGS__)
 #endif
 
 #endif

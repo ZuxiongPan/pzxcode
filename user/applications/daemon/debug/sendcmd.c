@@ -1,4 +1,29 @@
+/*
+ * sendcmd -- drive the daemon over its unix domain socket.
+ *
+ * Two jobs on one connection:
+ *
+ *   debug (-d): hand a single command to the debug target. "info" makes the
+ *               daemon dump its runtime status on its own stdout, any other
+ *               string is printed verbatim by the daemon. That is the cheapest
+ *               way to see that a request arrived and what it carried.
+ *
+ *   load  (-n): send <count> packets over one connection, each carrying a
+ *               fresh random payload of -s bytes, optionally paced by -T.
+ *
+ * -r decides whether the reply is printed. A load run does not need it, and
+ * every read is a syscall this tool would otherwise charge to the measurement,
+ * so it stays off by default. Replies are still collected, never ignored: in a
+ * load run the socket has to be drained or the daemon blocks on its send and
+ * the run throttles itself (see run_batch()), and a single call waits for its
+ * ack because the daemon drops a request whose socket closed first (see
+ * run_once()).
+ *
+ * Wire format, one SEQPACKET record per request:
+ *   {"target":"<name>","command":"<cmd>"[,"pad":"<random>"]}
+ */
 #include <errno.h>
+#include <limits.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -6,29 +31,49 @@
 #include <stdbool.h>
 #include <time.h>
 #include <unistd.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 
 #include "dconf.h"
 #include "dcomp_info.h"
-#include "channel/sock_proto.h"
 
-#define IO_TIMEOUT_SEC  3
-#define REQ_MAX         LINUX_PAGE_SIZE
-#define PAD_MAX         4000
+#define IO_TIMEOUT_SEC   3
+// how long a call without -r still waits for the ack before giving up: the
+// daemon reclaims the mailbox of a client whose peer closed, so a request
+// still queued at that moment would be dropped with its socket
+#define ACK_GRACE_MS     200
+// the daemon rejects a record larger than one page, so must this tool
+#define REQ_MAX          LINUX_PAGE_SIZE
+#define PAD_MAX          4000
+// a shorter gap would measure this tool's scheduler, not the daemon's pace
+#define INTERVAL_MS_MIN  10
 // keep at most this many round trips: percentiles do not need every sample,
-// and an unbounded array would be the only place this tool allocates per run
-#define RTT_KEEP_MAX    65536L
+// and an unbounded array would be the only thing allocated per run
+#define RTT_KEEP_MAX     65536L
 
 struct opt {
-    int count;
-    int window;
-    int pad;
-    bool quiet;
-    bool wait;
-    const char *target;
-    const char *cmd;
+    int count;              // -n, packets to send
+    int pad;                // -s, random payload bytes per packet
+    int interval_ms;        // -T, gap between two packets, 0 means as fast
+    bool wait;              // -r, read the reply of every packet
+    const char *target;     // -t
+    const char *cmd;        // -d
 };
+
+/* The record is assembled once; only the random payload is rewritten per
+ * packet. cJSON is deliberately avoided here: the point of a benchmark is to
+ * measure the daemon, and paying for a full serialiser per request would
+ * measure this tool instead. Keeping the buffer also means a -n run costs one
+ * random fill plus one send() per packet, nothing else. */
+struct packet {
+    char buf[REQ_MAX];
+    size_t len;             // bytes to send, excluding the nul terminator
+    size_t pad_off;         // offset of the first random byte, 0 when no pad
+    size_t pad_len;         // random bytes to refresh before each send
+};
+
+static unsigned long long rng_state;
 
 static double now_ms(void)
 {
@@ -40,6 +85,34 @@ static double now_ms(void)
     }
 
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1000000.0;
+}
+
+/* xorshift64, seeded once per run: the payload only has to differ between
+ * packets, it does not have to be unpredictable. getrandom() per packet would
+ * add a syscall to every measurement. */
+static void rng_seed(void)
+{
+    struct timespec ts;
+
+    (void)clock_gettime(CLOCK_REALTIME, &ts);
+    rng_state = (unsigned long long)ts.tv_nsec
+        ^ ((unsigned long long)ts.tv_sec << 20)
+        ^ ((unsigned long long)getpid() << 40);
+    if (rng_state == 0)
+    {
+        rng_state = 88172645463325252ULL;
+    }
+
+    return ;
+}
+
+static unsigned int rng_next(void)
+{
+    rng_state ^= rng_state << 13;
+    rng_state ^= rng_state >> 7;
+    rng_state ^= rng_state << 17;
+
+    return (unsigned int)(rng_state >> 32);
 }
 
 static int uds_connect(const char *path)
@@ -78,8 +151,8 @@ static int uds_connect(const char *path)
         return Fail;
     }
 
-    /* The server may legitimately produce no reply at all; never wait forever.
-     * In batch mode a single timeout must not abort the run, recv_reply()
+    /* The daemon may legitimately produce no reply at all; never wait forever.
+     * In batch mode a single timeout must not abort the run, recv_record()
      * reports it and the loop moves on. */
     tv.tv_sec = IO_TIMEOUT_SEC;
     tv.tv_usec = 0;
@@ -89,32 +162,20 @@ static int uds_connect(const char *path)
     return fd;
 }
 
-/* Build the request in one pass. cJSON is deliberately avoided here: the
- * point of a benchmark is to measure the server, and paying for a full
- * serialiser per request would measure this tool instead.
- *
- * tag_seq appends " <seq>" to the command, but only in batch mode. A single
- * shot must send the command string exactly as the user typed it: the
- * dispatcher matches "info" with strcmp, so "info 0" would be rejected as an
- * unknown command. The sequence number is a benchmark tag, not part of the
- * command grammar, so it has no business appearing there. */
-static int build_request(char *buf, size_t cap, const char *target,
-    const char *cmd, long seq, int pad, bool tag_seq)
+/* Build the record once. The payload area is filled with a placeholder here
+ * and refreshed by packet_refill() before every send. */
+static int packet_build(struct packet *pkt, const char *target,
+    const char *cmd, int pad)
 {
-    int n = 0;
     size_t used = 0;
+    int n = 0;
 
-    if (tag_seq)
-    {
-        n = snprintf(buf, cap, "{\"target\":\"%s\",\"command\":\"%s %ld\"",
-            target, cmd, seq);
-    }
-    else
-    {
-        n = snprintf(buf, cap, "{\"target\":\"%s\",\"command\":\"%s\"",
-            target, cmd);
-    }
-    if (n < 0 || (size_t)n >= cap)
+    pkt->pad_off = 0;
+    pkt->pad_len = 0;
+
+    n = snprintf(pkt->buf, sizeof(pkt->buf), "{\"target\":\"%s\",\"command\":\"%s\"",
+        target, cmd);
+    if (n < 0 || (size_t)n >= sizeof(pkt->buf))
     {
         return Fail;
     }
@@ -122,33 +183,50 @@ static int build_request(char *buf, size_t cap, const char *target,
 
     if (pad > 0)
     {
-        n = snprintf(buf + used, cap - used, ",\"pad\":\"");
-        if (n < 0 || (size_t)n >= cap - used)
+        n = snprintf(pkt->buf + used, sizeof(pkt->buf) - used, ",\"pad\":\"");
+        if (n < 0 || (size_t)n >= sizeof(pkt->buf) - used)
         {
             return Fail;
         }
         used += (size_t)n;
 
-        for (int i = 0; i < pad; i++)
+        // payload, then the closing quote, '}' and the nul terminator
+        if (used + (size_t)pad + 3 > sizeof(pkt->buf))
         {
-            if (used + 2 >= cap)
-            {
-                return Fail;
-            }
-            buf[used++] = (char)('a' + (i % 26));
+            return Fail;
         }
-
-        buf[used++] = '"';
+        pkt->pad_off = used;
+        pkt->pad_len = (size_t)pad;
+        memset(pkt->buf + used, 'a', (size_t)pad);
+        used += (size_t)pad;
+        pkt->buf[used++] = '"';
     }
 
-    if (used + 2 >= cap)
+    if (used + 2 > sizeof(pkt->buf))
     {
         return Fail;
     }
-    buf[used++] = '}';
-    buf[used] = '\0';
+    pkt->buf[used++] = '}';
+    pkt->buf[used] = '\0';
+    pkt->len = used;
 
-    return (int)used;
+    return Success;
+}
+
+static void packet_refill(struct packet *pkt)
+{
+    // printable only, and no quote or backslash: the payload lands inside a
+    // json string that the daemon parses, escaping it per packet would cost
+    // more than drawing from a safe alphabet
+    static const char alphabet[] =
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+
+    for (size_t i = 0; i < pkt->pad_len; i++)
+    {
+        pkt->buf[pkt->pad_off + i] = alphabet[rng_next() % (sizeof(alphabet) - 1)];
+    }
+
+    return ;
 }
 
 /* Replies may be text ("armd: ...") or binary; keep the output safe. */
@@ -238,6 +316,88 @@ static int recv_record(int fd, char *buf, size_t cap)
     }
 }
 
+/* Throw away whatever the daemon already answered. Without this a fire and
+ * forget run fills the receive queue of the socket, the daemon blocks in
+ * send(), stops reading, and the sender ends up measuring its own back
+ * pressure instead of the daemon. return: >= 0 records dropped, -1 peer gone */
+static long drain_replies(int fd, char *buf, size_t cap)
+{
+    long n = 0;
+
+    for (;;)
+    {
+        ssize_t r = recv(fd, buf, cap, MSG_DONTWAIT | MSG_TRUNC);
+
+        if (r > 0)
+        {
+            n++;
+            continue;
+        }
+        if (r < 0)
+        {
+            if (errno == EINTR)
+            {
+                continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+            {
+                return n;
+            }
+            return -1;
+        }
+
+        // r == 0: the daemon closed its end
+        return -1;
+    }
+}
+
+/* Wait for the socket to become readable, bounded. */
+static bool wait_readable(int fd, int ms)
+{
+    struct pollfd pfd;
+
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+
+    for (;;)
+    {
+        int ret = poll(&pfd, 1, ms);
+
+        if (ret < 0 && errno == EINTR)
+        {
+            continue;
+        }
+
+        return ret > 0;
+    }
+}
+
+static void sleep_ms(double ms)
+{
+    struct timespec ts;
+
+    if (ms <= 0.0)
+    {
+        return ;
+    }
+
+    ts.tv_sec = (time_t)(ms / 1000.0);
+    ts.tv_nsec = (long)((ms - (double)ts.tv_sec * 1000.0) * 1000000.0);
+    if (ts.tv_nsec >= 1000000000L)
+    {
+        ts.tv_sec++;
+        ts.tv_nsec -= 1000000000L;
+    }
+
+    while (nanosleep(&ts, &ts) < 0 && errno == EINTR)
+    {
+        ;
+    }
+
+    return ;
+}
+
 static int cmp_double(const void *a, const void *b)
 {
     double x = *(const double *)a;
@@ -251,43 +411,63 @@ static int cmp_double(const void *a, const void *b)
     return (x > y) ? 1 : 0;
 }
 
+static bool parse_int(const char *text, int *out)
+{
+    char *end = NULL;
+    long val = 0;
+
+    errno = 0;
+    val = strtol(text, &end, 10);
+    if (errno != 0 || end == text || *end != '\0' || val < INT_MIN || val > INT_MAX)
+    {
+        return false;
+    }
+
+    *out = (int)val;
+
+    return true;
+}
+
+/* target and command are pasted into a json string as is, so a quote or a
+ * backslash would change the document the daemon parses */
+static bool text_is_sendable(const char *text)
+{
+    for (const unsigned char *p = (const unsigned char *)text; *p != '\0'; p++)
+    {
+        if (*p < 0x20 || *p == 0x7f || *p == '"' || *p == '\\')
+        {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 static void usage(const char *me)
 {
     fprintf(stderr,
-        "usage: %s [-d] [-r] [-t target -c command]\n"
-        "          [-n count] [-p window] [-s bytes] [-q]\n"
-        "  -r            wait for the reply (implied by -n > 1)\n"
-        "  -d            dump the daemon status, answered on the receiving\n"
-        "                socket channel without being routed\n"
-        "  -t  <target>  target component name (default 'debug')\n"
-        "  -c  <command> command string sent to the target\n"
-        "  -n  <count>   total requests, batch mode prints a summary (default 1)\n"
-        "  -p  <window>  requests kept in flight per connection (default 1)\n"
-        "  -s  <bytes>   pad the request to roughly this size (max %d)\n"
-        "  -q            do not dump the reply\n",
-        me, PAD_MAX);
+        "usage: %s [-r] [-d <command>] [-t <target>]\n"
+        "          [-n <count> [-s <bytes>] [-T <ms>]]\n"
+        "  -r            wait for the daemon reply and print it\n"
+        "  -d <command>  command handed to the debug target: \"info\" dumps\n"
+        "                the daemon status, any other string is printed by\n"
+        "                the daemon as is\n"
+        "  -t <target>   component the request is routed to (default \"%s\")\n"
+        "  -n <count>    packets sent over one connection (default 1)\n"
+        "  -s <bytes>    random payload carried by every packet (0..%d)\n"
+        "  -T <ms>       gap between two packets of a -n run, at least %d\n",
+        me, SOCK_PROTO_DEBUG_TARGET, PAD_MAX, INTERVAL_MS_MIN);
 }
 
-static int run_single(int fd, const struct opt *opt, char *req, size_t cap,
+static int run_once(int fd, const struct opt *opt, struct packet *pkt,
     char *rbuf, size_t rcap)
 {
-    int len = build_request(req, cap, opt->target, opt->cmd, 0, opt->pad,
-        false);
     int n = 0;
 
-    if (len <= 0)
-    {
-        printf("request does not fit in %zu bytes, lower -s\n", cap);
-        return Fail;
-    }
+    printf("-> %s target=%s command=\"%s\" %zu bytes\n",
+        UDS_PATH, opt->target, opt->cmd, pkt->len);
 
-    if (!opt->quiet)
-    {
-        printf("-> %s: \"%s\" (%d bytes, 1 SEQPACKET record)\n",
-            UDS_PATH, req, len);
-    }
-
-    if (send(fd, req, (size_t)len, MSG_NOSIGNAL) != (ssize_t)len)
+    if (send(fd, pkt->buf, pkt->len, MSG_NOSIGNAL) != (ssize_t)pkt->len)
     {
         printf("send: %s\n", strerror(errno));
         return Fail;
@@ -295,6 +475,16 @@ static int run_single(int fd, const struct opt *opt, char *req, size_t cap,
 
     if (!opt->wait)
     {
+        /* -r is about seeing the reply, not about delivery: the ack is still
+         * collected here, because the daemon reclaims the mailbox of a client
+         * whose peer closed and would drop a request that is still queued when
+         * this socket goes away. The wait is bounded, a daemon that answers
+         * nothing must not block the caller. */
+        if (wait_readable(fd, ACK_GRACE_MS))
+        {
+            (void)recv_record(fd, rbuf, rcap);
+        }
+        printf("(sent, reply not printed)\n");
         return Success;
     }
 
@@ -310,12 +500,9 @@ static int run_single(int fd, const struct opt *opt, char *req, size_t cap,
         return Fail;
     }
 
-    if (!opt->quiet)
-    {
-        printf("<- %d bytes: ", n);
-        dump_reply(rbuf, (size_t)n);
-        putchar('\n');
-    }
+    printf("<- %d bytes: ", n);
+    dump_reply(rbuf, (size_t)n);
+    putchar('\n');
 
     if (reply_is_error(rbuf, (size_t)n))
     {
@@ -326,114 +513,98 @@ static int run_single(int fd, const struct opt *opt, char *req, size_t cap,
     return Success;
 }
 
-static int run_batch(int fd, const struct opt *opt, char *req, size_t cap,
+static int run_batch(int fd, const struct opt *opt, struct packet *pkt,
     char *rbuf, size_t rcap)
 {
     long total = opt->count;
-    long ok = 0, bad = 0, err = 0, timeout = 0;
-    long seq = 0, inflight = 0, rtt_n = 0;
+    long sent = 0, ok = 0, bad = 0, timeout = 0, lost = 0, rtt_n = 0;
     size_t rtt_cap = (size_t)(total < RTT_KEEP_MAX ? total : RTT_KEEP_MAX);
     double *rtts = NULL;
-    double *sent = NULL;
     double t0 = 0.0, elapsed = 0.0;
     int ret = Success;
 
     rtts = calloc(rtt_cap == 0 ? 1 : rtt_cap, sizeof(double));
-    sent = calloc((size_t)opt->window, sizeof(double));
-    if (rtts == NULL || sent == NULL)
+    if (rtts == NULL)
     {
         printf("out of memory\n");
-        ret = Fail;
-        goto out;
+        return Fail;
     }
+
+    printf("bench: %d packets, payload %d bytes, target %s, gap %d ms\n",
+        opt->count, opt->pad, opt->target, opt->interval_ms);
 
     t0 = now_ms();
 
-    while (inflight > 0 || seq < total)
+    for (long i = 0; i < total; i++)
     {
-        // fill the window first: keep the pipe busy instead of waiting for
-        // each reply, which is what separates throughput from round trip time
-        while (inflight < opt->window && seq < total)
+        double sent_at = 0.0;
+
+        packet_refill(pkt);
+
+        if (send(fd, pkt->buf, pkt->len, MSG_NOSIGNAL) != (ssize_t)pkt->len)
         {
-            int len = build_request(req, cap, opt->target, opt->cmd, seq,
-                opt->pad, true);
-
-            if (len <= 0)
-            {
-                printf("request does not fit in %zu bytes, lower -s\n", cap);
-                err += total - seq;
-                seq = total;
-                ret = Fail;
-                break;
-            }
-
-            if (send(fd, req, (size_t)len, MSG_NOSIGNAL) != (ssize_t)len)
-            {
-                printf("send: %s\n", strerror(errno));
-                err += total - ok - bad - timeout;
-                ret = Fail;
-                goto out;
-            }
-
-            sent[inflight] = now_ms();
-            inflight++;
-            seq++;
-        }
-
-        if (inflight == 0)
-        {
+            printf("send failed on packet %ld: %s\n", i + 1, strerror(errno));
+            lost += total - i;
+            ret = Fail;
             break;
         }
+        sent++;
+        sent_at = now_ms();
 
-        int n = recv_record(fd, rbuf, rcap);
-
-        if (n > 0)
+        if (opt->wait)
         {
-            double d = now_ms() - sent[0];
+            int n = recv_record(fd, rbuf, rcap);
 
-            if (inflight > 1)
+            if (n > 0)
             {
-                memmove(sent, sent + 1, (size_t)(inflight - 1) * sizeof(double));
+                double d = now_ms() - sent_at;
+
+                // an error reply means the request never reached the handler,
+                // so it must not pollute the latency samples of the others
+                if (reply_is_error(rbuf, (size_t)n))
+                {
+                    bad++;
+                }
+                else
+                {
+                    ok++;
+
+                    if (rtt_n < (long)rtt_cap)
+                    {
+                        rtts[rtt_n++] = d;
+                    }
+                }
             }
-            inflight--;
-
-            // an error reply means the request never reached the handler, so it
-            // must not pollute the latency samples of the successful ones
-            if (reply_is_error(rbuf, (size_t)n))
+            else if (n == 0)
             {
-                bad++;
+                // a timed out record was dropped somewhere: the daemon logs it,
+                // a client can only count it
+                timeout++;
             }
             else
             {
-                ok++;
-
-                if (rtt_n < (long)rtt_cap)
-                {
-                    rtts[rtt_n++] = d;
-                }
+                printf("connection lost after %ld packets\n", sent);
+                lost += total - sent;
+                ret = Fail;
+                break;
             }
         }
-        else if (n == 0)
+        else if (drain_replies(fd, rbuf, rcap) < 0)
         {
-            // a timed out record means the request was dropped somewhere: the
-            // server logs it, a client can only count it
-            if (inflight > 1)
-            {
-                memmove(sent, sent + 1, (size_t)(inflight - 1) * sizeof(double));
-            }
-            inflight--;
-            timeout++;
-        }
-        else
-        {
-            printf("(connection lost after %ld replies)\n", ok + bad);
-            err += total - ok - bad - timeout;
+            printf("connection lost after %ld packets\n", sent);
+            lost += total - sent;
             ret = Fail;
-            goto out;
+            break;
+        }
+
+        if (opt->interval_ms > 0 && i + 1 < total)
+        {
+            // measured from the moment the packet left, so the gap stays the
+            // configured one instead of drifting with the daemon's latency
+            sleep_ms((double)opt->interval_ms - (now_ms() - sent_at));
         }
     }
 
-out:
     elapsed = (now_ms() - t0) / 1000.0;
 
     if (rtt_n > 1)
@@ -444,11 +615,19 @@ out:
     // ok and bad are reported apart on purpose: the daemon answers a dropped
     // request with an error record, and a single "ok" number would make a
     // saturated run look healthy
-    printf("test: ok=%ld bad=%ld timeout=%ld err=%ld\n",
-        ok, bad, timeout, err);
-    printf("time: %.3fs  thr=%.0f msg/s (ok %.0f msg/s)\n", elapsed,
-        elapsed > 0.0 ? (double)(ok + bad) / elapsed : 0.0,
-        elapsed > 0.0 ? (double)ok / elapsed : 0.0);
+    if (opt->wait)
+    {
+        printf("test: sent=%ld ok=%ld bad=%ld timeout=%ld lost=%ld\n",
+            sent, ok, bad, timeout, lost);
+    }
+    else
+    {
+        printf("test: sent=%ld lost=%ld (replies not read, use -r to count them)\n",
+            sent, lost);
+    }
+
+    printf("time: %.3fs  thr=%.0f pkt/s\n", elapsed,
+        elapsed > 0.0 ? (double)sent / elapsed : 0.0);
 
     if (bad > 0)
     {
@@ -483,7 +662,6 @@ out:
     }
 
     free(rtts);
-    free(sent);
 
     return ret;
 }
@@ -491,16 +669,16 @@ out:
 int main(int argc, char **argv)
 {
     struct opt opt = {
-        .count = 1, .window = 1, .pad = 0, .quiet = false, .wait = false,
-        .target = SOCK_PROTO_DEBUG_TARGET, .cmd = NULL
+        .count = 1, .pad = 0, .interval_ms = 0, .wait = false,
+        .target = SOCK_PROTO_DEBUG_TARGET, .cmd = "ping"
     };
+    struct packet pkt;
+    char rbuf[REQ_MAX + 1];
     int ch = 0;
     int fd = -1;
     int ret = Success;
-    char req[REQ_MAX];
-    char rbuf[REQ_MAX + 1];
 
-    while ((ch = getopt(argc, argv, "rdt:c:n:p:s:qh")) != -1)
+    while ((ch = getopt(argc, argv, "rd:t:n:s:T:h")) != -1)
     {
         switch (ch)
         {
@@ -508,74 +686,81 @@ int main(int argc, char **argv)
             opt.wait = true;
             break;
         case 'd':
-            // ask the receiving channel to dump the daemon status, no route
-            opt.target = SOCK_PROTO_DEBUG_TARGET;
+            opt.cmd = optarg;
             break;
         case 't':
             opt.target = optarg;
             break;
-        case 'c':
-            opt.cmd = optarg;
-            break;
         case 'n':
-            opt.count = atoi(optarg);
-            break;
-        case 'p':
-            opt.window = atoi(optarg);
+            if (!parse_int(optarg, &opt.count))
+            {
+                printf("-n needs an integer, got \"%s\"\n", optarg);
+                return Fail;
+            }
             break;
         case 's':
-            opt.pad = atoi(optarg);
+            if (!parse_int(optarg, &opt.pad))
+            {
+                printf("-s needs an integer, got \"%s\"\n", optarg);
+                return Fail;
+            }
             break;
-        case 'q':
-            opt.quiet = true;
+        case 'T':
+            if (!parse_int(optarg, &opt.interval_ms))
+            {
+                printf("-T needs an integer, got \"%s\"\n", optarg);
+                return Fail;
+            }
             break;
-        case '?':
         case 'h':
+            usage(argv[0]);
+            return Success;
+        case '?':
         default:
             usage(argv[0]);
             return Fail;
         }
     }
 
-    if (opt.cmd == NULL)
-    {
-        opt.cmd = "ping";
-    }
     if (opt.count < 1)
     {
         printf("-n must be at least 1\n");
         return Fail;
     }
-    if (opt.window < 1)
+    if (opt.pad < 0 || opt.pad > PAD_MAX)
     {
-        opt.window = 1;
-    }
-    if (opt.window > opt.count)
-    {
-        opt.window = opt.count;
-    }
-    if (opt.pad < 0)
-    {
-        opt.pad = 0;
-    }
-    if (opt.pad > PAD_MAX)
-    {
-        printf("-s must not exceed %d bytes\n", PAD_MAX);
+        printf("-s must be between 0 and %d\n", PAD_MAX);
         return Fail;
     }
-    if (strchr(opt.target, '"') != NULL || strchr(opt.cmd, '"') != NULL)
+    if (opt.interval_ms < 0)
     {
-        printf("target and command must not contain a double quote\n");
+        printf("-T must not be negative\n");
+        return Fail;
+    }
+    if (opt.interval_ms > 0 && opt.interval_ms < INTERVAL_MS_MIN)
+    {
+        printf("note: -T raised to the %d ms minimum\n", INTERVAL_MS_MIN);
+        opt.interval_ms = INTERVAL_MS_MIN;
+    }
+    if (opt.interval_ms > 0 && opt.count < 2)
+    {
+        // a single packet has no interval to keep
+        opt.interval_ms = 0;
+    }
+    if (!text_is_sendable(opt.target) || !text_is_sendable(opt.cmd))
+    {
+        printf("target and command must be printable text without quote or backslash\n");
         return Fail;
     }
 
-    // a batch is only meaningful if replies are collected: without them there
-    // is no way to tell "processed" from "dropped", and the socket buffer
-    // would simply fill up and block the sender
-    if (opt.count > 1)
+    if (packet_build(&pkt, opt.target, opt.cmd, opt.pad) != Success)
     {
-        opt.wait = true;
+        printf("request does not fit in %zu bytes, lower -s\n", sizeof(pkt.buf));
+        return Fail;
     }
+
+    rng_seed();
+    packet_refill(&pkt);
 
     fd = uds_connect(UDS_PATH);
     if (fd < 0)
@@ -585,16 +770,11 @@ int main(int argc, char **argv)
 
     if (opt.count == 1)
     {
-        ret = run_single(fd, &opt, req, sizeof(req), rbuf, sizeof(rbuf));
+        ret = run_once(fd, &opt, &pkt, rbuf, sizeof(rbuf));
     }
     else
     {
-        if (!opt.quiet)
-        {
-            printf("bench: %d requests, window %d, pad %d, target %s\n",
-                opt.count, opt.window, opt.pad, opt.target);
-        }
-        ret = run_batch(fd, &opt, req, sizeof(req), rbuf, sizeof(rbuf));
+        ret = run_batch(fd, &opt, &pkt, rbuf, sizeof(rbuf));
     }
 
     close(fd);

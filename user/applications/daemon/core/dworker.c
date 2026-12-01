@@ -64,7 +64,6 @@ static inline struct dtask* alloc_task(struct dtask_pool *pool)
         pool->bitmap[i] |= (1U << bit_pos);
         slot_idx = i * BITMAP_UNIT_BITS + bit_pos;
         ret = (struct dtask *) (pool->base + slot_idx * pool->slot_size);
-        ret->id = worker_mgr.queue.total;
         ret->slot_idx = slot_idx;
         ret->next = NULL;
         break;
@@ -119,13 +118,12 @@ static inline bool mb_push(struct dcomp *comp, struct dtask *task)
 {
     struct dtask_queue *q = &worker_mgr.queue;
 
-    if (unlikely(comp->mb_count >= COMP_MAILBOX_MAXCNT))
+    if (comp->mb_count >= COMP_MAILBOX_MAXCNT)
     {
         // the depth is capped because parked tasks keep their slot reserved:
         // an unbounded mailbox would starve the shared pool for everybody
         q->drop++;
-        derror("comp[%s] mailbox full, dropping msgid[0x%x]\n",
-            comp->name, task->msgid);
+        derror("comp[%s] mailbox full, dropping msgid[0x%x]\n", comp->name, task->msgid);
         return false;
     }
 
@@ -142,10 +140,9 @@ static inline bool mb_push(struct dcomp *comp, struct dtask *task)
     comp->mb_count++;
     q->mb_pending++;
 
-    if (unlikely(comp->mb_count == COMP_MAILBOX_MAXCNT))
+    if (comp->mb_count == COMP_MAILBOX_MAXCNT)
     {
-        demerg("comp[%s] mailbox depth reached the limit %u\n",
-            comp->name, COMP_MAILBOX_MAXCNT);
+        demerg("comp[%s] mailbox depth reached the limit %u\n", comp->name, COMP_MAILBOX_MAXCNT);
     }
 
     return true;
@@ -216,8 +213,7 @@ void worker_comp_purge(struct dcomp *comp)
 
     if (dropped != 0)
     {
-        demerg("component[%s] reused with %u undelivered tasks, dropped\n",
-            comp->name == NULL ? "no name" : comp->name, dropped);
+        demerg("component[%s] reused with %u undelivered tasks, dropped\n", comp->name, dropped);
     }
 
     return ;
@@ -365,18 +361,18 @@ static void* monitor_thread(void *arg)
 
     while (true)
     {
-        pthread_mutex_lock(&worker_mgr.monitor_lock);
+        pthread_mutex_lock(&worker_mgr.monitor.lock);
         if (!atomic_load(&ctx->status) || atomic_load(&worker_mgr.stop))
         {
-            pthread_mutex_unlock(&worker_mgr.monitor_lock);
+            pthread_mutex_unlock(&worker_mgr.monitor.lock);
             break;
         }
 
         clock_gettime(CLOCK_MONOTONIC, &ts);
         ts.tv_sec += MONITOR_INTERVAL_SEC;
-        pthread_cond_clockwait(&worker_mgr.monitor_cond, &worker_mgr.monitor_lock,
+        pthread_cond_clockwait(&worker_mgr.monitor.cond, &worker_mgr.monitor.lock,
             CLOCK_MONOTONIC, &ts);
-        pthread_mutex_unlock(&worker_mgr.monitor_lock);
+        pthread_mutex_unlock(&worker_mgr.monitor.lock);
 
         pthread_mutex_lock(&queue->lock);
         // pending means work that is neither running nor finished: both the
@@ -439,21 +435,15 @@ int worker_mgr_init(void)
     real_workers = 0;
     atomic_init(&worker_mgr.stop, false);
 
-    pthread_mutex_init(&worker_mgr.monitor_lock, NULL);
-    inner_ret = pthread_cond_init(&worker_mgr.monitor_cond, NULL);
-    if (inner_ret != 0)
-    {
-        derror("monitor cond init failed: %d\n", inner_ret);
-        pthread_mutex_destroy(&worker_mgr.monitor_lock);
-        return Fail;
-    }
+    pthread_mutex_init(&worker_mgr.monitor.lock, NULL);
+    pthread_cond_init(&worker_mgr.monitor.cond, NULL);
 
     taskmem = calloc(1, TASK_QUEUE_SIZE);
     if (taskmem == NULL)
     {
-        derror("failed to alloc task memory\n");
-        pthread_cond_destroy(&worker_mgr.monitor_cond);
-        pthread_mutex_destroy(&worker_mgr.monitor_lock);
+        earlylog("failed to alloc task memory\n");
+        pthread_cond_destroy(&worker_mgr.monitor.cond);
+        pthread_mutex_destroy(&worker_mgr.monitor.lock);
         return Fail;
     }
 
@@ -480,7 +470,7 @@ int worker_mgr_init(void)
     if (inner_ret != 0)
     {
         worker_mgr.monitor.valid = false;
-        derror("failed to create monitor thread\n");
+        earlylog("failed to create monitor thread\n");
     }
     else
     {
@@ -489,11 +479,11 @@ int worker_mgr_init(void)
 
     if (unlikely(real_workers <= (WORKER_MAXNUM / 2) || !worker_mgr.monitor.valid))
     {
-        derror("failed to create worker threads or monitor thread\n");
+        earlylog("worker valid %u, monitor valid %d\n", real_workers, worker_mgr.monitor.valid);
         return Fail;
     }
 
-    dprint("created worker threads [%d], expect [%d], monitor thread [%d]\n", real_workers, WORKER_MAXNUM, worker_mgr.monitor.valid);
+    earlylog("created worker threads [%d], expect [%d], monitor thread [%d]\n", real_workers, WORKER_MAXNUM, worker_mgr.monitor.valid);
     return Success;
 }
 
@@ -515,9 +505,9 @@ void worker_mgr_stop(void)
     pthread_cond_broadcast(&worker_mgr.queue.cond);
     pthread_mutex_unlock(&worker_mgr.queue.lock);
 
-    pthread_mutex_lock(&worker_mgr.monitor_lock);
-    pthread_cond_broadcast(&worker_mgr.monitor_cond);
-    pthread_mutex_unlock(&worker_mgr.monitor_lock);
+    pthread_mutex_lock(&worker_mgr.monitor.lock);
+    pthread_cond_broadcast(&worker_mgr.monitor.cond);
+    pthread_mutex_unlock(&worker_mgr.monitor.lock);
 
     for (int i = 0; i < WORKER_MAXNUM; i++)
     {
@@ -567,8 +557,8 @@ void worker_mgr_destroy(void)
     pthread_cond_destroy(&worker_mgr.queue.cond);
     pthread_mutex_destroy(&worker_mgr.queue.lock);
     
-    pthread_cond_destroy(&worker_mgr.monitor_cond);
-    pthread_mutex_destroy(&worker_mgr.monitor_lock);
+    pthread_cond_destroy(&worker_mgr.monitor.cond);
+    pthread_mutex_destroy(&worker_mgr.monitor.lock);
 
     // taskmem must be valid, because it was checked when initialized
     free(taskmem);

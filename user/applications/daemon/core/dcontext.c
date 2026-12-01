@@ -13,7 +13,7 @@
 #include "core/dworker.h"
 #include "core/dcontext.h"
 
-static struct dctx g_ctx;
+static struct dctx g_ctx = { 0 };
 
 struct dctx* dctx_instance(void)
 {
@@ -34,14 +34,12 @@ static inline void dctx_init_check(int judge)
 void dctx_init(void)
 {
     int ret = Success;
-    struct epoll_event ev;
+    struct epoll_event ev = { 0 };
 
-    memset(&g_ctx, 0, sizeof(struct dctx));
     g_ctx.epfd = -1;
     g_ctx.wakefd = -1;
-
+    g_ctx.next_dynamic_id = DCOMPID_DYNAMIC_START;
     atomic_init(&g_ctx.status, false);
-    atomic_init(&g_ctx.next_dynamic_id, DCOMPID_DYNAMIC_START);
     pthread_rwlock_init(&g_ctx.id_tb.rwlock, NULL);
     for (unsigned int i = 0; i < COMPREC_HTABLE_SIZE; i++)
     {
@@ -55,7 +53,6 @@ void dctx_init(void)
     g_ctx.wakefd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     dctx_init_check(g_ctx.wakefd < 0);
 
-    memset(&ev, 0, sizeof(ev));
     ev.events = EPOLLIN;
     // the wake up fd is not a channel, this is the only fd listened with out channel info
     ev.data.ptr = NULL;
@@ -66,7 +63,7 @@ void dctx_init(void)
     ret = worker_mgr_init();
     dctx_init_check(ret != Success);
     
-    dprint("context init success\n");
+    earlylog("context init success\n");
     return ;
 }
 
@@ -219,7 +216,7 @@ int dcomp_init(struct dcomp *comp, const char *name, unsigned int id)
 
     if (id == DCOMPID_RESERVED)
     {
-        comp->dcompid = atomic_fetch_add(&g_ctx.next_dynamic_id, 1);
+        comp->dcompid = g_ctx.next_dynamic_id++;
     }
     else
     {

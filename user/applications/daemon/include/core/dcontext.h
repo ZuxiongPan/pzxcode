@@ -63,7 +63,10 @@ struct htable {
 // this is the daemon-context definition
 struct dctx {
     atomic_bool status;
-    atomic_uint next_dynamic_id;
+    // current next_dynamic_id only modified in main thread
+    // which means there is no cross-thread race condition
+    // when worker need to create a new dynamic component, change this type to atomic_uint
+    unsigned int next_dynamic_id;
     int epfd;
     int wakefd;     // eventfd used to break out of epoll_wait from any thread
     struct htable id_tb;
