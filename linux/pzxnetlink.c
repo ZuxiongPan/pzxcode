@@ -105,7 +105,7 @@ static struct proc_dir_entry *genl_proc = NULL;
 static void timer_work_func(struct work_struct *work)
 {
     char payload[128] = {0};
-    int len = 0, ret = 0;
+    int ret = 0;
 
     ticks++;
     if (ticks >= 1000 && READ_ONCE(running))
@@ -116,8 +116,8 @@ static void timer_work_func(struct work_struct *work)
         return;
     }
 
-    len = snprintf(payload, sizeof(payload), "ABCD ticks=%d wxyz", ticks);
-    ret = genl_async_send(USER_TEST_MODNAME, ACT_TEST, payload, len + 1);
+    snprintf(payload, sizeof(payload), "ABCD ticks=%d wxyz", ticks);
+    ret = genl_async_send(USER_TEST_MODNAME, ACT_TEST, payload, strlen(payload) + 1);
     if (ret && ret != -ESRCH)
         pr_err("genl_async_send failed: ret = %d\n", ret);
 
