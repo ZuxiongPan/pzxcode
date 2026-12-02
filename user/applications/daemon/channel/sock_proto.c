@@ -63,7 +63,7 @@ int sock_proto_handle_input(unsigned int srcid, unsigned int reply_msgid,
     unsigned int data_size, const char *data)
 {
     cJSON *root = NULL;
-    cJSON *obj = NULL, *cmd = NULL;
+    cJSON *obj = NULL, *data_item = NULL;
     const char *target = NULL;
     const struct dcomp *dst = NULL;
 
@@ -93,24 +93,24 @@ int sock_proto_handle_input(unsigned int srcid, unsigned int reply_msgid,
     }
     target = obj->valuestring;
 
-    cmd = cJSON_GetObjectItem(root, "command");
-    if (!cmd || !cJSON_IsString(cmd) || cmd->valuestring == NULL)
+    data_item = cJSON_GetObjectItem(root, "data");
+    if (!data_item || !cJSON_IsString(data_item) || data_item->valuestring == NULL)
     {
-        derror("missing command field for target[%s]\n", target);
+        derror("missing data field for target[%s]\n", target);
         cJSON_Delete(root);
-        reply_error(srcid, reply_msgid, "missing command");
+        reply_error(srcid, reply_msgid, "missing data");
         return -EINVAL;
     }
 
     if (strcmp(target, SOCK_PROTO_DEBUG_TARGET) == 0)
     {
-        if (strcmp(cmd->valuestring, "info") == 0)
+        if (strcmp(data_item->valuestring, "info") == 0)
         {
             dump_status();
         }
         else
         {
-            dprint("unrealized debug command[%s]\n", cmd->valuestring);
+            dprint("unrealized debug data[%s]\n", data_item->valuestring);
         }
 
         cJSON_Delete(root);
@@ -131,7 +131,7 @@ int sock_proto_handle_input(unsigned int srcid, unsigned int reply_msgid,
     }
 
     if (unlikely(task_enqueue_by_id(srcid, dst->dcompid, MSGID_INPUT_SOCKET,
-        strlen(cmd->valuestring) + 1, cmd->valuestring) != Success))
+        strlen(data_item->valuestring) + 1, data_item->valuestring) != Success))
     {
         derror("route to[%s] failed, %u bytes dropped\n", dst->name, data_size);
         reply_error(srcid, reply_msgid, "task queue full");

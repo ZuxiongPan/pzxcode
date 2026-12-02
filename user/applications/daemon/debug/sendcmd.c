@@ -20,17 +20,17 @@ struct options {
     int count;              // -n, packets to send
     int pad_size;           // -s, random payload bytes per packet
     int interval_ms;        // -i, gap between two packets, 0 means as fast
-    bool wait;              // -r, read the reply of every packet
     const char *target;     // -t
-    const char *cmd;        // -c
+    const char *data;       // -d
 };
+
+static int seed;
 
 static void usage(const char *me)
 {
     fprintf(stderr,
-        "usage: %s [-r] [-c <command>] [-t <target>]\n"
-        "          [-n <count> [-s <bytes>] [-i <ms>]]\n"
-        "  -r            wait for the daemon reply and print it\n"
+        "usage: %s [-c <command>] [-t <target>]\n"
+        "          [-n <count> [-s <bytes>] [-i <ms>]\n"
         "  -c <command>  command handed to the target -t\n"
         "  -t <target>   component the request is routed to (default \"%s\")\n"
         "  -n <count>    packets sent over one connection (default 1)\n"
@@ -135,21 +135,69 @@ static int recv_record(int fd, char *buf, size_t cap)
     }
 }
 
-int send_once(int fd, const char *target, const char *cmd, bool wait)
+int send_once(int fd, const char *target, const char *data)
 {
     int ret = Success;
-    char buf[LINUX_PAGE_SIZE];
+    char buf[LINUX_PAGE_SIZE] = { 0 };
 
-    snprintf(buf, sizeof(buf), "{\"target\":\"%s\", \"command\":\"%s\"}", target, cmd);
+    snprintf(buf, sizeof(buf), "{\"target\":\"%s\",\"data\":\"%s\"}", target, data);
     ret = send(fd, buf, strlen(buf) + 1, MSG_NOSIGNAL);
     if (ret < 0)
     {
         printf("send(%s): %s\n", buf, strerror(errno));
         return Fail;
     }
-    if (wait)
+    memset(buf, 0, sizeof(buf));
+    ret = recv_record(fd, buf, sizeof(buf));
+    if (ret < 0)
     {
-        ret = recv_record(fd, buf, sizeof(buf));
+        printf("recv failed: %s\n", strerror(errno));
+    }
+    else
+    {
+        printf("got reply: %s\n", buf);
+    }
+
+    return ret;
+}
+
+static inline void generate_random_bytes(char *buf, int buflen)
+{
+    const char *altchrs = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+-*/=~!@#$%^&()_[]{}|;:,.<>?";
+    const int altlen = (int)strlen(altchrs);
+    for (int i = 0; i < buflen; i++)
+    {
+        buf[i] = altchrs[seed % altlen];
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+    }
+    buf[buflen - 1] = '\0';
+
+    return ;
+}
+
+int send_batch(int fd, const struct options *opt)
+{
+    int ret = Success;
+    char buf[LINUX_PAGE_SIZE] = { 0 };
+    char randdata[PAD_MAX] = { 0 };
+    int send_cnt = 0;
+
+    for (int i = 0; i < opt->count; i++)
+    {
+        usleep(opt->interval_ms * 1000);
+        memset(buf, 0, sizeof(buf));
+        generate_random_bytes(randdata, opt->pad_size > PAD_MAX ? PAD_MAX : opt->pad_size);
+        snprintf(buf, sizeof(buf), "{\"target\":\"%s\",\"data\":\"%s\"}", opt->target, randdata);
+        printf("[send] %d: %s\n", i, buf);
+        ret = send(fd, buf, strlen(buf) + 1, MSG_NOSIGNAL);
+        if (ret < 0)
+        {
+            printf("send(%d) failed: %s\n", i, strerror(errno));
+            continue;
+        }
+        send_cnt++;
     }
 
     return ret;
@@ -158,22 +206,20 @@ int send_once(int fd, const char *target, const char *cmd, bool wait)
 int main(int argc, char **argv)
 {
     struct options opt = {
-        .count = 1, .pad_size = 0, .interval_ms = 0, .wait = false,
-        .target = SOCK_PROTO_DEBUG_TARGET, .cmd = "test"
+        .count = 1, .pad_size = 0, .interval_ms = 0,
+        .target = SOCK_PROTO_DEBUG_TARGET, .data = "test"
     };
     int ch = 0;
     int fd = -1;
     int ret = Success;
+    seed = getpid();
 
-    while ((ch = getopt(argc, argv, "rc:t:n:s:i:h")) != -1)
+    while ((ch = getopt(argc, argv, "d:c:t:n:s:i:h")) != -1)
     {
         switch (ch)
         {
-        case 'r':
-            opt.wait = true;
-            break;
-        case 'c':
-            opt.cmd = optarg;
+        case 'd':
+            opt.data = optarg;
             break;
         case 't':
             opt.target = optarg;
@@ -195,7 +241,7 @@ int main(int argc, char **argv)
         case 'i':
             if (!parse_int(optarg, &opt.interval_ms))
             {
-                printf("-T needs an integer, got \"%s\"\n", optarg);
+                printf("-i needs an integer, got \"%s\"\n", optarg);
                 return Fail;
             }
             break;
@@ -243,11 +289,14 @@ int main(int argc, char **argv)
 
     if (opt.count == 1)
     {
-        ret = send_once(fd, opt.target, opt.cmd, opt.wait);
+        ret = send_once(fd, opt.target, opt.data);
     }
     else
     {
-        //ret = send_batch();
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        ret = send_batch(fd, &opt);
     }
     close(fd);
 
