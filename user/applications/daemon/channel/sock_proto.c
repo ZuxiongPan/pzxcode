@@ -30,7 +30,7 @@ static void reply_error(unsigned int dstid, unsigned int reply_msgid, const char
     char buf[160];
     int len = 0;
 
-    len = snprintf(buf, sizeof(buf), "{\"result\":\"error\",\"reason\":\"%s\"}", reason);
+    len = snprintf(buf, sizeof(buf), "{\"reply\":\"%s\"}", reason);
     if (unlikely(len < 0 || (size_t)len >= sizeof(buf)))
     {
         derror("failed to format error reply\n");
@@ -48,7 +48,7 @@ static void reply_error(unsigned int dstid, unsigned int reply_msgid, const char
 
 static void reply_ok(unsigned int dstid, unsigned int reply_msgid)
 {
-    static const char ack[] = "{\"result\":\"ok\"}";
+    static const char ack[] = "{\"reply\":\"ok\"}";
 
     if (unlikely(task_enqueue_by_id(dstid, dstid, reply_msgid,
         (unsigned int)(sizeof(ack) - 1), ack) != Success))

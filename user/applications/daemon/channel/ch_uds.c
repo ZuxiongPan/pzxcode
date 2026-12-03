@@ -119,7 +119,7 @@ static int ch_uds_reply_error(struct uds_client *client, const char *text)
     char buf[LINUX_PAGE_SIZE];
     int len = 0;
 
-    len = snprintf(buf, sizeof(buf), "error: %s\n", text);
+    len = snprintf(buf, sizeof(buf), "{\"reply\": \"%s\"}", text);
     if (unlikely(len < 0))
     {
         return Fail;

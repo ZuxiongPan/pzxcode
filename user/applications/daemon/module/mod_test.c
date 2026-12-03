@@ -1,9 +1,13 @@
 #include <errno.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <stdint.h>
 #include <string.h>
 #include <stdbool.h>
 #include <ctype.h>
+#include <time.h>
+#include <unistd.h>
 
 #include "dlog.h"
 #include "dconf.h"
@@ -15,25 +19,161 @@
 #include "core/dworker.h"
 #include "lib/cJSON.h"
 
+#define IO_CHUNK_SIZE       (1024U * 1024U)
+#define IO_MB_MAX           100U
+
+#define IO_RAND_SRC        "/dev/urandom"
+#define IO_OUTPUTFILE         "/var/test.out"
+
 static struct dcomp testmod;
+
+static uint64_t now_ns(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+// DJB2 over an explicit length, so a payload does not have to be nul
+// terminated and an embedded nul cannot silently shorten the hash
+static unsigned int payload_hash(const char *data, unsigned int len)
+{
+    unsigned int key = 5381;
+    unsigned int i = 0;
+
+    for (i = 0; i < len; i++)
+    {
+        // char may be signed, a negative value would be sign-extended here
+        key = ((key << 5) + key) + (unsigned int)(unsigned char)data[i];
+    }
+
+    return key;
+}
+
+static int io_run(int mb)
+{
+    int ret = 0, i = 0;
+    char *buf = calloc(1, IO_CHUNK_SIZE);
+    if (unlikely(buf == NULL))
+    {
+        derror("test: malloc failed\n");
+        return ret;
+    }
+
+    int sfd = open(IO_RAND_SRC, O_RDONLY);
+    if (unlikely(sfd < 0))
+    {
+        derror("test: open %s failed, errno: %d\n", IO_RAND_SRC, errno);
+        free(buf);
+        return ret;
+    }
+
+    int dfd = open(IO_OUTPUTFILE, O_WRONLY | O_CREAT, 0644);
+    if (unlikely(dfd < 0))
+    {
+        derror("test: open %s failed, errno: %d\n", IO_OUTPUTFILE, errno);
+        close(sfd);
+        free(buf);
+        return ret;
+    }
+
+    for (i = 0; i < mb; i++)
+    {
+        ret = read(sfd, buf, IO_CHUNK_SIZE);
+        if (unlikely(ret < 0))
+        {
+            derror("test: read from %s failed, errno: %d\n", IO_RAND_SRC, errno);
+            fsync(dfd);
+            close(sfd);
+            close(dfd);
+            free(buf);
+            return ret;
+        }
+        lseek(dfd, 0, SEEK_SET);
+        ret = write(dfd, buf, ret);
+        if (unlikely(ret < 0))
+        {
+            derror("test: write to %s failed, errno: %d\n", IO_OUTPUTFILE, errno);
+            fsync(dfd);
+            close(sfd);
+            close(dfd);
+            free(buf);
+            return ret;
+        }
+    }
+
+    ret = i;
+    fsync(dfd);
+    free(buf);
+    close(dfd);
+    close(sfd);
+    return ret;
+}
 
 static int msg_test_input_sock_handler(const struct dcomp *comp, unsigned int srcid,
     unsigned int data_size, const char *data)
 {
-    const char *reply = "{\"result\":\"received\"}";
-    static int total = 0;
+    static unsigned int total = 0;
+    char reply[192];
+    unsigned int len = 0;
+    unsigned int hash = 0;
+    int mb = 0;
+    int rlen = 0;
+    int ret = 0;
 
     if (unlikely(data == NULL || data_size == 0))
     {
-        derror("socket receive an empty request\n");
+        derror("test: socket receive an empty request\n");
         return -EINVAL;
     }
 
-    total++;
-    dprint("socket receive [%s], total %u\n", data, total);
+    // sock_proto appends a nul, and only the bytes before it are the payload
+    len = data_size;
+    if (data[len - 1U] == '\0')
+    {
+        len--;
+    }
+    if (unlikely(len == 0U))
+    {
+        derror("test: socket receive an empty payload\n");
+        return -EINVAL;
+    }
+
+    hash = payload_hash(data, len);
+    mb = hash % IO_MB_MAX + 1;
+
+    uint64_t start = now_ns();
+    ret = io_run(mb);
+    uint64_t end = now_ns();
+
+    if (unlikely(ret != mb))
+    {
+        rlen = snprintf(reply, sizeof(reply),
+            "{\"reply\":\"io failed\",\"written\":\"%dMB\",\"time\":\"%llums\",\"hash\":\"0x%08x\"}",
+            ret, (end - start) / 1000000ULL, hash);
+        if (unlikely(rlen < 0 || (size_t)rlen >= sizeof(reply)))
+        {
+            derror("test: reply overflow\n");
+            return Fail;
+        }
+    }
+    else
+    {
+        total++;
+        rlen = snprintf(reply, sizeof(reply),
+            "{\"reply\":\"io success\",\"written\":\"%dMB\",\"time\":\"%llums\",\"hash\":\"0x%08x\"}",
+            ret, (end - start) / 1000000ULL, hash);
+        if (unlikely(rlen < 0 || (size_t)rlen >= sizeof(reply)))
+        {
+            derror("test: reply overflow\n");
+            return Fail;
+        }
+    }
 
     if (unlikely(task_enqueue_by_id(comp->dcompid, srcid, MSGID_SOCKET_RESPONSE,
-        sizeof(reply), reply) != Success))
+        (unsigned int)rlen + 1U, reply) != Success))
     {
         derror("test: reply enqueue failed\n");
         return Fail;
@@ -58,7 +198,7 @@ static int msg_test_input_genl_handler(const struct dcomp *comp, unsigned int sr
     char buf[data_size];
     for (unsigned int i = 0; i < data_size; i++)
     {
-        if (!isprint(data[i]))
+        if (!isprint((unsigned char)data[i]))
         {
             buf[i] = '.';
         }

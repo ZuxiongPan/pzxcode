@@ -172,18 +172,6 @@ void stop_dctx_evloop(void)
     }
 }
 
-// DJB2 hash function
-static inline unsigned int str_to_key(const char *str)
-{
-    unsigned int key = 5381;
-    for (const char *p = str; *p; p++)
-    {
-        // char may be signed, a negative value would be sign-extended here
-        key = ((key << 5) + key) + (unsigned int)(unsigned char)(*p);
-    }
-    return key;
-}
-
 int dcomp_init(struct dcomp *comp, const char *name, unsigned int id)
 {
     if (comp == NULL || name == NULL)
@@ -324,7 +312,7 @@ void dctx_info(void)
     struct lnode *node = NULL;
     char buf[LINUX_PAGE_SIZE];
 
-    bytes += snprintf(buf + bytes, sizeof(buf) - bytes, "----------[Context]----------\nid\thandlers\tname\n");
+    bytes += snprintf(buf + bytes, sizeof(buf) - bytes, "Version: [%s]\n----------[Context]----------\nid\thandlers\tname\n", ARMD_VERSION);
     pthread_rwlock_rdlock(&g_ctx.id_tb.rwlock);
     for (unsigned int i = 0; i < COMPREC_HTABLE_SIZE; i++)
     {
