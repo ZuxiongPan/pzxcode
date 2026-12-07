@@ -58,14 +58,15 @@
 		ranges;
 
 		mblkrsv: memblkrsv@86000000 {
-			reg = <0x0 0x86000000 0x0 0x800000>;
+			reg = <0x0 0x86000000 0x0 0x1000000>;
 			no-map;
 		};
-
+/*
 		mblkencrsv: memblk_encrsv@86800000 {
 			reg = <0x0 0x86800000 0x0 0x800000>;
 			no-map;
 		};
+*/
 	};
 
 	soc {
@@ -93,12 +94,12 @@
 			compatible = "pzx,memblk";
 			memory-region = <&mblkrsv>;
 		};
-
+/*
 		memblkenc {
 			compatible = "pzx,memblkenc";
 			memory-region = <&mblkencrsv>;
 		};
-
+*/
 		serial0: serial@400000 {
 			compatible = "arm,pl011", "arm,primecell";
 			reg = <0x0 0x00400000 0x0 0x00001000>;
@@ -151,6 +152,7 @@
 			#interrupt-cells = <2>;
 		};
 
+/*
 		i2c0: i2c@1100000 {
 			compatible = "pzx,pzx-i2c";
 			reg = <0x0 0x01100000 0x0 0x1000>;
@@ -159,6 +161,7 @@
 			#size-cells = <0>;
 			status = "okay";
 		};
+*/
 	};
 
 	gpio-keys {
