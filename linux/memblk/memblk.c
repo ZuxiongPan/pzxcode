@@ -1,20 +1,10 @@
-/*
- * memblk: a reserved-memory backed block device with transparent AES-XTS
- * encryption.
- *
- * The block layer logic is the original blk-mq based memblk driver, the
- * crypto part is ported from the former memblkenc driver:
- *   - one XTS data unit per 512 byte sector, the tweak is the sector number
- *   - backing memory always holds ciphertext, reads are decrypted in place
- *   - writes encrypt in place, push the ciphertext out, then restore the
- *     caller's buffer so the page cache never sees transformed data
- */
 #include <linux/module.h>
 #include <linux/blkdev.h>
 #include <linux/blk-mq.h>
 #include <linux/platform_device.h>
 #include <linux/of_address.h>
 #include <linux/of_reserved_mem.h>
+#include <linux/io.h>
 #include <linux/scatterlist.h>
 #include <linux/crypto.h>
 #include <linux/unaligned.h>
@@ -35,7 +25,7 @@
 static const u8 memblk_key[MEMBLK_KEY_SIZE] = "0123456789abcdef0123456789abcdef";
 
 struct memblk_device {
-    void __iomem *vaddr;
+    void *vaddr;
     resource_size_t phyaddr;
     resource_size_t memsize;
     int major;
@@ -183,7 +173,7 @@ static const struct blk_mq_ops memblk_mq_ops = {
     .queue_rq = memblk_queue_rq,
 };
 
-const struct block_device_operations memdisk_fops = {
+static const struct block_device_operations memdisk_fops = {
     .owner = THIS_MODULE,
 };
 
@@ -223,11 +213,11 @@ static int memblk_probe(struct platform_device *pdev)
 
     memblk->phyaddr = res.start;
     memblk->memsize = resource_size(&res);
-    memblk->vaddr = devm_ioremap(&pdev->dev, memblk->phyaddr, memblk->memsize);
-    if(NULL == memblk->vaddr)
+    memblk->vaddr = devm_memremap(&pdev->dev, memblk->phyaddr, memblk->memsize, MEMREMAP_WB);
+    if(IS_ERR(memblk->vaddr))
     {
         pr_err("ioremap for memory block device failed\n");
-        return -ENOMEM;
+        return PTR_ERR(memblk->vaddr);
     }
 
     memblk->tfm = crypto_alloc_skcipher(MEMBLK_CIPHER, 0, 0);
@@ -301,10 +291,13 @@ static int memblk_probe(struct platform_device *pdev)
         crypto_free_skcipher(memblk->tfm);
         memblk->tfm = NULL;
     }
-
-    pr_info("memblk init ret = %d, block device start address 0x%llx, cipher %s\n",
-            ret, (unsigned long long)memblk->vaddr, MEMBLK_CIPHER);
-    genl_async_send(USER_MEMBLK_MODNAME, ACT_ADD, MEMBLK_DEVICE_NAME, sizeof(MEMBLK_DEVICE_NAME));
+    else
+    {
+        pr_info("memblk init success, block device start address 0x%llx, cipher %s\n",
+            (unsigned long long)memblk->vaddr, MEMBLK_CIPHER);
+        genl_async_send(USER_MEMBLK_MODNAME, ACT_ADD,
+            MEMBLK_DEVICE_NAME, sizeof(MEMBLK_DEVICE_NAME));
+    }
 
     return ret;
 }
