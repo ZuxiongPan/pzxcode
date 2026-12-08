@@ -72,7 +72,7 @@ static void memblk_timer_start_locked(void)
     }
 
     memblkmod.tid = timer_add(MEMBLK_TIMER_INTERVAL_MS, MEMBLK_TIMER_INTERVAL_MS,
-        true, ModMemblkId, MSGID_SYS_TIMER);
+        true, ModMemblkId, MSGID_TEST_TIMER);
     if (memblkmod.tid < 0)
     {
         derror("memblk statvfs timer add failed\n");
@@ -101,15 +101,16 @@ static void memblk_timer_stop_locked(void)
     return ;
 }
 
-static int memblk_setup_locked(struct memblk_info *info)
+static void memblk_setup_locked(struct memblk_info *info)
 {
     char *const mkfs_args[] = { "mkfs.minix", info->devpath, NULL };
     int ret = Success;
+    info->valid = false;
 
     if (access(info->devpath, F_OK) != 0)
     {
         dprint("[%s] %s is not ready yet\n", info->devname, info->devpath);
-        return -ENOENT;
+        return ;
     }
 
     ret = run_new_program_sync("mkfs.minix", mkfs_args, MEMBLK_MKFS_TIMEOUT_MS, NULL);
@@ -117,34 +118,33 @@ static int memblk_setup_locked(struct memblk_info *info)
     {
         derror("[%s] mkfs.minix on %s failed, code: %d\n",
             info->devname, info->devpath, ret);
-        return Fail;
+        return ;
     }
 
     if (mkdir(info->mntpath, 0755) != 0 && errno != EEXIST)
     {
         derror("[%s] mkdir %s failed, errno: %d\n", info->devname, info->mntpath, errno);
-        return Fail;
+        return ;
     }
 
     if (mount(info->devpath, info->mntpath, MEMBLK_FS_TYPE, 0, NULL) != 0)
     {
         derror("[%s] mount %s on %s failed, errno: %d\n",
             info->devname, info->devpath, info->mntpath, errno);
-        return Fail;
+        return ;
     }
 
-    if (statvfs(info->mntpath, &info->stvfs) != 0)
+    info->valid = true;
+
+    if (statvfs(info->mntpath, &info->stvfs) == 0)
     {
-        derror("[%s] statvfs %s failed, errno: %d\n", info->devname, info->mntpath, errno);
-        return Fail;
+        dprint("[%s] %s mounted on %s, bsize[%lu] blocks[%lu] bfree[%lu]\n",
+            info->devname, info->devpath, info->mntpath,
+            (unsigned long)info->stvfs.f_bsize, (unsigned long)info->stvfs.f_blocks,
+            (unsigned long)info->stvfs.f_bfree);
     }
 
-    dprint("[%s] %s mounted on %s, bsize[%lu] blocks[%lu] bfree[%lu]\n",
-        info->devname, info->devpath, info->mntpath,
-        (unsigned long)info->stvfs.f_bsize, (unsigned long)info->stvfs.f_blocks,
-        (unsigned long)info->stvfs.f_bfree);
-
-    return Success;
+    return ;
 }
 
 static int memblk_genl_add_handler(const struct dcomp *comp, uint32_t srcid,
@@ -152,6 +152,7 @@ static int memblk_genl_add_handler(const struct dcomp *comp, uint32_t srcid,
 {
     struct memblk_info *info = NULL;
     int ret = Success;
+    char mntpath[MEMBLK_NAME_LEN] = { 0 };
 
     UNUSED(comp);
     UNUSED(srcid);
@@ -184,33 +185,26 @@ static int memblk_genl_add_handler(const struct dcomp *comp, uint32_t srcid,
         snprintf(info->devname, sizeof(info->devname), "%s", data);
         snprintf(info->devpath, sizeof(info->devpath), "/dev/%s", data);
         snprintf(info->mntpath, sizeof(info->mntpath), "/mnt/%s", data);
+        snprintf(mntpath, sizeof(mntpath), "%s", info->mntpath);
         lnode_init(&info->node);
         list_add_tail(&info->node, &memblkmod.memblk_list);
         memblkmod.count++;
-
-        memblk_timer_start_locked();
     }
 
-    ret = memblk_setup_locked(info);
-    info->valid = (ret == Success);
+    memblk_setup_locked(info);
+    memblk_timer_start_locked();
+    ret = info->valid ? Success : Fail;
 
     pthread_mutex_unlock(&memblkmod.lock);
 
-    if (ret != Success)
+    if (ret == Success)
     {
-        if (ret == -ENOENT)
-        {
-            dprint("[%s] setup failed, the device is not prepared\n", data);
-        }
-        else
-        {
-            derror("[%s] setup failed, code: %d\n", data, ret);
-        }
-
-        return Fail;
+        (void)task_enqueue_by_id(ModMemblkId, ModTestId, MSGID_TEST_INNER_MSG1, sizeof(mntpath), mntpath);
     }
 
-    return Success;
+    ddebug("add memblk [%s], ret[%d]\n", data, ret);
+
+    return ret;
 }
 
 static int memblk_genl_remove_handler(const struct dcomp *comp, uint32_t srcid,
@@ -218,6 +212,7 @@ static int memblk_genl_remove_handler(const struct dcomp *comp, uint32_t srcid,
 {
     struct memblk_info *info = NULL;
     unsigned int left = 0;
+    char mntpath[MEMBLK_NAME_LEN] = { 0 };
 
     UNUSED(comp);
     UNUSED(srcid);
@@ -248,6 +243,7 @@ static int memblk_genl_remove_handler(const struct dcomp *comp, uint32_t srcid,
         derror("[%s] rmdir %s failed, errno: %d\n", data, info->mntpath, errno);
     }
 
+    snprintf(mntpath, sizeof(mntpath), "%s", info->mntpath);
     list_del(&info->node);
     free(info);
     memblkmod.count--;
@@ -261,6 +257,8 @@ static int memblk_genl_remove_handler(const struct dcomp *comp, uint32_t srcid,
 
     pthread_mutex_unlock(&memblkmod.lock);
 
+    (void)task_enqueue_by_id(ModMemblkId, ModTestId, MSGID_TEST_INNER_MSG2, sizeof(mntpath), mntpath);
+    
     dprint("[%s] removed, %u memblk left\n", data, left);
 
     return Success;
@@ -319,7 +317,7 @@ static int memblk_statvfs_handler(const struct dcomp *comp, uint32_t srcid,
 static const struct msg_handler memblk_handlers[] = {
     {.name = "genl-add", .msgid = MSGID_GENL_ACT_ADD, .func = memblk_genl_add_handler },
     {.name = "genl-remove", .msgid = MSGID_GENL_ACT_REMOVE, .func = memblk_genl_remove_handler },
-    {.name = "statvfs", .msgid = MSGID_SYS_TIMER, .func = memblk_statvfs_handler },
+    {.name = "statvfs", .msgid = MSGID_TEST_TIMER, .func = memblk_statvfs_handler },
 };
 
 static int memblkmod_init(void)

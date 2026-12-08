@@ -169,6 +169,28 @@ static inline struct dtask* mb_pop(struct dcomp *comp)
     return task;
 }
 
+// drop everything still parked in a mailbox and give the payload slots back to
+// the pool. caller must hold the queue lock. mb_pop() already keeps mb_count
+// and mb_pending straight, only the pool bits are left to recycle here
+static inline unsigned int mb_drain(struct dcomp *comp)
+{
+    unsigned int dropped = 0;
+
+    while (comp->mb_head != NULL)
+    {
+        struct dtask *task = mb_pop(comp);
+        int poolid = pool_select(task->data_size);
+
+        if (likely(poolid != PoolMax))
+        {
+            recycle_slot(poolid, task->slot_idx);
+        }
+        dropped++;
+    }
+
+    return dropped;
+}
+
 bool worker_comp_idle(const struct dcomp *comp)
 {
     struct dtask_queue *q = &worker_mgr.queue;
@@ -197,17 +219,7 @@ void worker_comp_purge(struct dcomp *comp)
     }
 
     pthread_mutex_lock(&q->lock);
-    while (comp->mb_head != NULL)
-    {
-        struct dtask *task = mb_pop(comp);
-        int poolid = pool_select(task->data_size);
-
-        if (likely(poolid != PoolMax))
-        {
-            recycle_slot(poolid, task->slot_idx);
-        }
-        dropped++;
-    }
+    dropped = mb_drain(comp);
     q->drop += dropped;
     pthread_mutex_unlock(&q->lock);
 
@@ -306,6 +318,7 @@ static void* worker_thread(void *arg)
             // valid in place - this is what makes the copy the old version
             // needed obsolete
             unsigned int slot_idx = task->slot_idx;
+            unsigned int dropped = 0;
             int poolid = pool_select(task->data_size);
 
             process_task(task);
@@ -323,6 +336,31 @@ static void* worker_thread(void *arg)
             else
             {
                 recycle_slot(poolid, slot_idx);
+            }
+
+            // shutdown: the task that just returned is the last one to run.
+            // the rest of the mailbox belongs to callers that most likely gave
+            // up already (a sendcmd timeout drops its uds client), so running
+            // them one after another only burns the remaining IO budget before
+            // pthread_join() can return - that is what turned a TERM on reboot
+            // into tens of seconds of useless work. one request in flight is
+            // allowed to finish, everything queued behind it is dropped.
+            if (unlikely(atomic_load(&worker_mgr.stop)))
+            {
+                if (comp != NULL)
+                {
+                    dropped = mb_drain(comp);
+                    queue->drop += dropped;
+                    comp->busy = false;
+
+                    if (dropped != 0)
+                    {
+                        demerg("shutdown: component[%s] dropped %u parked tasks\n",
+                            comp->name, dropped);
+                    }
+                }
+                pthread_mutex_unlock(&queue->lock);
+                break;
             }
 
             // hand over to the next parked task without releasing the token,

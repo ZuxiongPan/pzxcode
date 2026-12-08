@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <limits.h>
 #include <stdint.h>
+#include <stddef.h> // offsetof
 #include <time.h>
 #include <poll.h>
 #include <unistd.h>
@@ -243,12 +244,35 @@ static unsigned int recv_tail(int fd, unsigned int got, int timeout_ms)
     return got;
 }
 
-int send_once(int fd, const char *target, const char *data)
+static inline void generate_random_bytes(char *buf, int buflen);
+
+int send_once(int fd, const struct options *opt)
 {
     int ret = Success;
     char buf[LINUX_PAGE_SIZE] = { 0 };
+    char randdata[PAD_MAX + 1] = { 0 };
+    const char *data = opt->data;
+    int len = 0;
 
-    int len = snprintf(buf, sizeof(buf), "{\"target\":\"%s\",\"data\":\"%s\"}", target, data);
+    // -s and -w used to be batch only, so "sendcmd -t x -s 200 -w 30" silently
+    // sent the default payload and then gave up after the fixed 3 s timeout
+    // armed in uds_connect(). both now apply to a single packet too.
+    if (opt->pad_size > 0)
+    {
+        generate_random_bytes(randdata, opt->pad_size);
+        data = randdata;
+    }
+
+    if (opt->waiting > 0)
+    {
+        struct timeval tv;
+
+        tv.tv_sec = opt->waiting;
+        tv.tv_usec = 0;
+        (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    }
+
+    len = snprintf(buf, sizeof(buf), "{\"target\":\"%s\",\"data\":\"%s\"}", opt->target, data);
     ret = send(fd, buf, len, MSG_NOSIGNAL);
     if (ret < 0)
     {
@@ -417,7 +441,7 @@ int main(int argc, char **argv)
 
     if (opt.count == 1)
     {
-        ret = send_once(fd, opt.target, opt.data);
+        ret = send_once(fd, &opt);
     }
     else
     {

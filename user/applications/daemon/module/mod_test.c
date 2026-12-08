@@ -19,13 +19,15 @@
 #include "core/dworker.h"
 #include "lib/cJSON.h"
 
-#define IO_CHUNK_SIZE       (1024U * 1024U)
-#define IO_MB_MAX           100U
+#define IO_CHUNK_SIZE       (2 * 1024 * 1024)
+#define IO_MB_IN2_MAX           60U
+#define PATH_LEN                64
 
 #define IO_RAND_SRC        "/dev/urandom"
-#define IO_OUTPUTFILE         "/var/test.out"
+#define IO_DEF_OUTFILE         "/var/test.out"
 
 static struct dcomp testmod;
+static char io_outfile[PATH_LEN] = IO_DEF_OUTFILE;
 
 static uint64_t now_ns(void)
 {
@@ -52,7 +54,7 @@ static unsigned int payload_hash(const char *data, unsigned int len)
     return key;
 }
 
-static int io_run(int mb)
+static int io_run(int mb_in2)
 {
     int ret = 0, i = 0;
     char *buf = calloc(1, IO_CHUNK_SIZE);
@@ -70,16 +72,16 @@ static int io_run(int mb)
         return ret;
     }
 
-    int dfd = open(IO_OUTPUTFILE, O_WRONLY | O_CREAT, 0644);
+    int dfd = open(io_outfile, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (unlikely(dfd < 0))
     {
-        derror("test: open %s failed, errno: %d\n", IO_OUTPUTFILE, errno);
+        derror("test: open %s failed, errno: %d\n", io_outfile, errno);
         close(sfd);
         free(buf);
         return ret;
     }
 
-    for (i = 0; i < mb; i++)
+    for (i = 0; i < mb_in2; i++)
     {
         ret = read(sfd, buf, IO_CHUNK_SIZE);
         if (unlikely(ret < 0))
@@ -95,7 +97,7 @@ static int io_run(int mb)
         ret = write(dfd, buf, ret);
         if (unlikely(ret < 0))
         {
-            derror("test: write to %s failed, errno: %d\n", IO_OUTPUTFILE, errno);
+            derror("test: write to %s failed, errno: %d\n", io_outfile, errno);
             fsync(dfd);
             close(sfd);
             close(dfd);
@@ -119,7 +121,7 @@ static int msg_test_input_sock_handler(const struct dcomp *comp, unsigned int sr
     char reply[192];
     unsigned int len = 0;
     unsigned int hash = 0;
-    int mb = 0;
+    int mb_in2 = 0;
     int rlen = 0;
     int ret = 0;
 
@@ -142,17 +144,17 @@ static int msg_test_input_sock_handler(const struct dcomp *comp, unsigned int sr
     }
 
     hash = payload_hash(data, len);
-    mb = hash % IO_MB_MAX + 1;
+    mb_in2 = hash % IO_MB_IN2_MAX + 1;
 
     uint64_t start = now_ns();
-    ret = io_run(mb);
+    ret = io_run(mb_in2);
     uint64_t end = now_ns();
 
-    if (unlikely(ret != mb))
+    if (unlikely(ret != mb_in2))
     {
         rlen = snprintf(reply, sizeof(reply),
             "{\"reply\":\"io failed\",\"written\":\"%dMB\",\"time\":\"%llums\",\"hash\":\"0x%08x\"}",
-            ret, (end - start) / 1000000ULL, hash);
+            ret * 2, (end - start) / 1000000ULL, hash);
         if (unlikely(rlen < 0 || (size_t)rlen >= sizeof(reply)))
         {
             derror("test: reply overflow\n");
@@ -164,7 +166,7 @@ static int msg_test_input_sock_handler(const struct dcomp *comp, unsigned int sr
         total++;
         rlen = snprintf(reply, sizeof(reply),
             "{\"reply\":\"io success\",\"written\":\"%dMB\",\"time\":\"%llums\",\"hash\":\"0x%08x\"}",
-            ret, (end - start) / 1000000ULL, hash);
+            ret * 2, (end - start) / 1000000ULL, hash);
         if (unlikely(rlen < 0 || (size_t)rlen >= sizeof(reply)))
         {
             derror("test: reply overflow\n");
@@ -214,9 +216,51 @@ static int msg_test_input_genl_handler(const struct dcomp *comp, unsigned int sr
     return Success;
 }
 
+static int msg_test_input_memblk_reg_handler(const struct dcomp *comp, unsigned int srcid,
+    unsigned int data_size, const char *data)
+{
+    UNUSED(comp);
+    UNUSED(srcid);
+
+    if (unlikely(data == NULL || data_size == 0))
+    {
+        derror("memblk_reg receive an empty request\n");
+        return -EINVAL;
+    }
+
+    snprintf(io_outfile, sizeof(io_outfile), "%s/test.out", data);
+    dprint("test: output file switched to %s\n", io_outfile);
+
+    return Success;
+}
+
+static int msg_test_input_memblk_remove_handler(const struct dcomp *comp, unsigned int srcid,
+    unsigned int data_size, const char *data)
+{
+    UNUSED(comp);
+    UNUSED(srcid);
+
+    if (unlikely(data == NULL || data_size == 0))
+    {
+        derror("memblk_del receive an empty request\n");
+        return -EINVAL;
+    }
+
+    // compare on the prefix only: strstr would also match a mount point that
+    // happens to appear in the middle of the path
+    if (strncmp(io_outfile, data, data_size) == 0)
+    {
+        snprintf(io_outfile, sizeof(io_outfile), "%s", IO_DEF_OUTFILE);
+    }
+
+    return Success;
+}
+
 static const struct msg_handler handlers[] = {
     { .name = "socket_input", .msgid = MSGID_INPUT_SOCKET, .func = msg_test_input_sock_handler },
     { .name = "genl_input", .msgid = MSGID_GENL_ACT_TEST, .func = msg_test_input_genl_handler },
+    { .name = "memblk_reg", .msgid = MSGID_TEST_INNER_MSG1, .func = msg_test_input_memblk_reg_handler },
+    { .name = "memblk_del", .msgid = MSGID_TEST_INNER_MSG2, .func = msg_test_input_memblk_remove_handler },
 };
 
 static int testmod_init(void)
