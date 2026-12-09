@@ -152,8 +152,8 @@ int inform_to_armd(enum upgrade_stage stage)
 
     json_escape(escaped, sizeof(escaped), payload);
 
-    len = snprintf(msg, sizeof(msg), "{\"target\":\"%s\",\"result\":\"%s\"}",
-        UPG_JSON_TARGET, escaped);
+    len = snprintf(msg, sizeof(msg), "{\"target\":\"%s\",\"data\":\"%s\"}",
+        UPG_INFORM_TARGET, escaped);
     if (len < 0 || (size_t)len >= sizeof(msg))
     {
         printf("inform message is too long\n");
