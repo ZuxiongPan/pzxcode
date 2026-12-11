@@ -1,4 +1,3 @@
-/* this code is based on qemu-10.2.4 */
 #include "qemu/osdep.h"
 #include "qemu/units.h"
 #include "qemu/timer.h"
@@ -11,6 +10,7 @@
 #include "hw/arm/boot.h"
 #include "hw/sd/sd.h"
 #include "hw/char/pl011.h"
+#include "hw/ssi/ssi.h"
 #include "hw/loader.h"
 #include "hw/sysbus.h"
 #include "hw/irq.h"
@@ -26,6 +26,12 @@
 #include "hw/intc/arm_gicv3.h"
 #include "hw/intc/arm_gicv3_common.h"
 #include "net/net.h"
+
+#include <errno.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
 
 //#define pzxdebug(fmt, ...) qemu_log("[pzx] " fmt, ##__VA_ARGS__)
 #define pzxdebug(fmt, ...)
@@ -72,6 +78,30 @@ struct PzxSysctlState {
     MemoryRegion iomem;
 };
 
+// SPI proxy device (forwards SPI bus traffic to external Python process)
+#define TYPE_PZX_SPI_PROXY "pzx-spi-proxy"
+OBJECT_DECLARE_SIMPLE_TYPE(PzxSpiProxyState, PZX_SPI_PROXY)
+
+#define PZX_SPI_PROXY_SOF       0xA5
+#define PZX_SPI_PROXY_RSP_SOF   0x5A
+#define PZX_SPI_PROXY_OP_CS     0x01
+#define PZX_SPI_PROXY_OP_XFER   0x02
+
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
+
+struct PzxSpiProxyState {
+    SSIPeripheral parent_obj;
+
+    char *socket_path;
+    uint32_t timeout_ms;
+
+    int listen_fd;
+    int client_fd;
+    bool cs_active;
+};
+
 enum {
     ID_MROM = 0,
     ID_SRAM,
@@ -81,6 +111,7 @@ enum {
     ID_SYSCTL,
     ID_VIRTIO_NET,
     ID_GPIO,
+    ID_SPI0,
     ID_GIC_DIST,
     ID_GIC_REDIST,
     ID_DRAM,
@@ -89,6 +120,7 @@ enum {
 #define IRQ_GPIO 0
 #define IRQ_VIRTIO_NET 1
 #define IRQ_SD 2
+#define IRQ_SPI0 3
 #define IRQ_UART0 16
 #define IRQ_UART1 17
 
@@ -101,6 +133,7 @@ static const MemMapEntry pzx_memmap[] = {
     [ID_SYSCTL] = { 0x00600000, 0x00001000 },
     [ID_VIRTIO_NET] = { 0x00700000, 0x00000200 },
     [ID_GPIO] = { 0x00800000, 0x00001000 },
+    [ID_SPI0] = { 0x00900000, 0x00001000 },
     [ID_GIC_DIST] = { 0x01000000, 0x00010000 },
     [ID_GIC_REDIST] = { 0x01040000, 0x00080000 },
     [ID_DRAM] = { 0x80000000, 0x08000000 },
@@ -147,6 +180,288 @@ static void pzx_sysctl_init(Object *obj)
             state, "pzx-sysctl", 0x1000);
     sysbus_init_mmio(dev, &state->iomem);
 }
+
+// pzx-spi-proxy device
+static bool pzx_spi_proxy_write_all(int fd, const uint8_t *buf, size_t len)
+{
+    size_t done = 0;
+
+    while (done < len) {
+        ssize_t ret = send(fd, buf + done, len - done, MSG_NOSIGNAL);
+
+        if (ret < 0 && errno == EINTR) {
+            continue;
+        }
+        if (ret <= 0) {
+            return false;
+        }
+        done += ret;
+    }
+
+    return true;
+}
+
+static bool pzx_spi_proxy_read_all(int fd, uint8_t *buf, size_t len)
+{
+    size_t done = 0;
+
+    while (done < len) {
+        ssize_t ret = recv(fd, buf + done, len - done, 0);
+
+        if (ret < 0 && errno == EINTR) {
+            continue;
+        }
+        if (ret <= 0) {
+            return false;
+        }
+        done += ret;
+    }
+
+    return true;
+}
+
+static void pzx_spi_proxy_drop_client(PzxSpiProxyState *s, const char *reason)
+{
+    if (s->client_fd >= 0) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "pzx-spi-proxy: closing Python connection: %s\n",
+                      reason);
+        close(s->client_fd);
+        s->client_fd = -1;
+    }
+}
+
+static bool pzx_spi_proxy_send_cs(PzxSpiProxyState *s)
+{
+    uint8_t frame[3] = {
+        PZX_SPI_PROXY_SOF,
+        PZX_SPI_PROXY_OP_CS,
+        s->cs_active ? 0x00 : 0x01,
+    };
+
+    if (s->client_fd < 0) {
+        return false;
+    }
+
+    if (!pzx_spi_proxy_write_all(s->client_fd, frame, sizeof(frame))) {
+        pzx_spi_proxy_drop_client(s, "failed to send CS event");
+        return false;
+    }
+
+    return true;
+}
+
+static bool pzx_spi_proxy_ensure_client(PzxSpiProxyState *s)
+{
+    struct pollfd pfd = {
+        .fd = s->listen_fd,
+        .events = POLLIN,
+    };
+    struct timeval tv;
+    int ret;
+    int fd;
+
+    if (s->client_fd >= 0) {
+        return true;
+    }
+
+    do {
+        ret = poll(&pfd, 1, (int)MIN(s->timeout_ms, INT_MAX));
+    } while (ret < 0 && errno == EINTR);
+
+    if (ret == 0) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "pzx-spi-proxy: no Python client connected to %s "
+                      "within %u ms\n",
+                      s->socket_path, s->timeout_ms);
+        return false;
+    }
+    if (ret < 0 || !(pfd.revents & POLLIN)) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "pzx-spi-proxy: poll() on listening socket failed: %s\n",
+                      ret < 0 ? strerror(errno) : "unexpected poll event");
+        return false;
+    }
+
+    do {
+        fd = accept(s->listen_fd, NULL, NULL);
+    } while (fd < 0 && errno == EINTR);
+
+    if (fd < 0) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "pzx-spi-proxy: accept() failed: %s\n",
+                      strerror(errno));
+        return false;
+    }
+
+    tv.tv_sec = s->timeout_ms / 1000;
+    tv.tv_usec = (s->timeout_ms % 1000) * 1000;
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) < 0 ||
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) < 0) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "pzx-spi-proxy: cannot set socket timeout: %s\n",
+                      strerror(errno));
+        close(fd);
+        return false;
+    }
+
+    s->client_fd = fd;
+    qemu_log("pzx-spi-proxy: Python client connected\n");
+
+    if (!pzx_spi_proxy_send_cs(s)) {
+        return false;
+    }
+
+    return true;
+}
+
+static void pzx_spi_proxy_realize(SSIPeripheral *ssidev, Error **errp)
+{
+    PzxSpiProxyState *s = PZX_SPI_PROXY(ssidev);
+    struct sockaddr_un addr = { 0 };
+    int fd;
+
+    if (!s->socket_path || !s->socket_path[0]) {
+        error_setg(errp, "pzx-spi-proxy: socket-path is empty");
+        return;
+    }
+    if (strlen(s->socket_path) >= sizeof(addr.sun_path)) {
+        error_setg(errp, "pzx-spi-proxy: socket path is too long: %s",
+                   s->socket_path);
+        return;
+    }
+
+    fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        error_setg_errno(errp, errno,
+                         "pzx-spi-proxy: socket() failed");
+        return;
+    }
+
+    addr.sun_family = AF_UNIX;
+    g_strlcpy(addr.sun_path, s->socket_path, sizeof(addr.sun_path));
+
+    if (unlink(s->socket_path) < 0 && errno != ENOENT) {
+        error_setg_errno(errp, errno,
+                         "pzx-spi-proxy: unlink(%s) failed",
+                         s->socket_path);
+        close(fd);
+        return;
+    }
+
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        error_setg_errno(errp, errno,
+                         "pzx-spi-proxy: bind(%s) failed",
+                         s->socket_path);
+        close(fd);
+        return;
+    }
+    if (listen(fd, 1) < 0) {
+        error_setg_errno(errp, errno,
+                         "pzx-spi-proxy: listen() failed");
+        close(fd);
+        unlink(s->socket_path);
+        return;
+    }
+
+    s->listen_fd = fd;
+    qemu_log("pzx-spi-proxy: listening on %s\n", s->socket_path);
+}
+
+static int pzx_spi_proxy_set_cs(SSIPeripheral *ssidev, bool cs_level)
+{
+    PzxSpiProxyState *s = PZX_SPI_PROXY(ssidev);
+
+    s->cs_active = !cs_level;
+
+    if (s->client_fd >= 0) {
+        pzx_spi_proxy_send_cs(s);
+    }
+
+    return 0;
+}
+
+static uint32_t pzx_spi_proxy_transfer(SSIPeripheral *ssidev, uint32_t value)
+{
+    PzxSpiProxyState *s = PZX_SPI_PROXY(ssidev);
+    uint8_t request[3] = {
+        PZX_SPI_PROXY_SOF,
+        PZX_SPI_PROXY_OP_XFER,
+        value & 0xff,
+    };
+    uint8_t response[2];
+
+    if (!pzx_spi_proxy_ensure_client(s)) {
+        return 0xff;
+    }
+
+    if (!pzx_spi_proxy_write_all(s->client_fd, request, sizeof(request)) ||
+        !pzx_spi_proxy_read_all(s->client_fd, response, sizeof(response))) {
+        pzx_spi_proxy_drop_client(s, "SPI transfer I/O failed");
+        return 0xff;
+    }
+
+    if (response[0] != PZX_SPI_PROXY_RSP_SOF) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "pzx-spi-proxy: invalid response header 0x%02x\n",
+                      response[0]);
+        pzx_spi_proxy_drop_client(s, "invalid response header");
+        return 0xff;
+    }
+
+    return response[1];
+}
+
+static void pzx_spi_proxy_unrealize(DeviceState *dev)
+{
+    PzxSpiProxyState *s = PZX_SPI_PROXY(dev);
+
+    pzx_spi_proxy_drop_client(s, "device unrealized");
+    if (s->listen_fd >= 0) {
+        close(s->listen_fd);
+        s->listen_fd = -1;
+    }
+    if (s->socket_path) {
+        unlink(s->socket_path);
+    }
+}
+
+static const Property pzx_spi_proxy_properties[] = {
+    DEFINE_PROP_STRING("socket-path", PzxSpiProxyState, socket_path),
+    DEFINE_PROP_UINT32("timeout-ms", PzxSpiProxyState, timeout_ms, 10000),
+};
+
+static void pzx_spi_proxy_instance_init(Object *obj)
+{
+    PzxSpiProxyState *s = PZX_SPI_PROXY(obj);
+
+    s->socket_path = g_strdup("/tmp/pzx-spi-nand.sock");
+    s->listen_fd = -1;
+    s->client_fd = -1;
+    s->cs_active = false;
+}
+
+static void pzx_spi_proxy_class_init(ObjectClass *klass, const void *data)
+{
+    SSIPeripheralClass *ssc = SSI_PERIPHERAL_CLASS(klass);
+    DeviceClass *dc = DEVICE_CLASS(klass);
+
+    ssc->realize = pzx_spi_proxy_realize;
+    ssc->set_cs = pzx_spi_proxy_set_cs;
+    ssc->transfer = pzx_spi_proxy_transfer;
+    ssc->cs_polarity = SSI_CS_LOW;
+
+    dc->unrealize = pzx_spi_proxy_unrealize;
+    device_class_set_props(dc, pzx_spi_proxy_properties);
+}
+
+static const TypeInfo pzx_spi_proxy_type_info = {
+    .name = TYPE_PZX_SPI_PROXY,
+    .parent = TYPE_SSI_PERIPHERAL,
+    .instance_size = sizeof(PzxSpiProxyState),
+    .instance_init = pzx_spi_proxy_instance_init,
+    .class_init = pzx_spi_proxy_class_init,
+};
 
 // qemu gpio button code
 static void pzx_btn_release_cb(void *opaque)
@@ -318,6 +633,18 @@ static void pzx_machine_init(MachineState *machine)
     sysbus_mmio_map(SYS_BUS_DEVICE(gpio), 0, pzx_memmap[ID_GPIO].base);
     sysbus_connect_irq(SYS_BUS_DEVICE(gpio), 0, qdev_get_gpio_in(state->gic, IRQ_GPIO));
 
+    // SPI controller + pzx-spi-proxy peripheral
+    DeviceState *spi_dev = qdev_new("pl022");
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(spi_dev), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(spi_dev), 0, pzx_memmap[ID_SPI0].base);
+    sysbus_connect_irq(SYS_BUS_DEVICE(spi_dev), 0, qdev_get_gpio_in(state->gic, IRQ_SPI0));
+
+    BusState *spi_bus = qdev_get_child_bus(spi_dev, "ssi");
+    DeviceState *spi_proxy = qdev_new(TYPE_PZX_SPI_PROXY);
+    qdev_prop_set_string(spi_proxy, "socket-path", "/tmp/pzx-spi-nand.sock");
+    qdev_prop_set_uint32(spi_proxy, "timeout-ms", 10000);
+    qdev_realize_and_unref(spi_proxy, spi_bus, &error_fatal);
+
     // set debug code gpio button
     for (i = 0; i < BTN_MAX; i++)
     {
@@ -375,6 +702,7 @@ static const TypeInfo pzx_machine_type_info = {
 static void pzx_machine_register_type(void)
 {
     type_register_static(&pzx_sysctl_type_info);
+    type_register_static(&pzx_spi_proxy_type_info);
     type_register_static(&pzx_machine_type_info);
 }
 type_init(pzx_machine_register_type)
