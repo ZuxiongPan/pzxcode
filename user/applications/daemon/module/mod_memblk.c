@@ -296,17 +296,16 @@ static int memblk_statvfs_handler(const struct dcomp *comp, uint32_t srcid,
             continue;
         }
 
-        dprint("[%s] bsize[%lu] blocks[%lu] bfree[%lu] bavail[%lu] files[%lu] ffree[%lu] usage[%lu%%]\n",
-            info->devname,
-            (unsigned long)info->stvfs.f_bsize,
-            (unsigned long)info->stvfs.f_blocks,
-            (unsigned long)info->stvfs.f_bfree,
-            (unsigned long)info->stvfs.f_bavail,
-            (unsigned long)info->stvfs.f_files,
-            (unsigned long)info->stvfs.f_ffree,
-            info->stvfs.f_blocks ?
-                (unsigned long)((info->stvfs.f_blocks - info->stvfs.f_bfree) * 100 /
-                    info->stvfs.f_blocks) : 0UL);
+        unsigned long usage = info->stvfs.f_blocks ?
+            (info->stvfs.f_blocks - info->stvfs.f_bfree) * 100 / info->stvfs.f_blocks : 0UL;
+        
+        if (usage >= 90)
+        {
+            dprint("[%s] bsize[%lu] blocks[%lu] bfree[%lu] bavail[%lu] files[%lu] ffree[%lu] usage[%lu%%]\n",
+                info->devname, (unsigned long)info->stvfs.f_bsize, (unsigned long)info->stvfs.f_blocks,
+                (unsigned long)info->stvfs.f_bfree, (unsigned long)info->stvfs.f_bavail,
+                (unsigned long)info->stvfs.f_files, (unsigned long)info->stvfs.f_ffree, usage);
+        }
     }
 
     pthread_mutex_unlock(&memblkmod.lock);

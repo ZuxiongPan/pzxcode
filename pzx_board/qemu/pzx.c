@@ -643,7 +643,9 @@ static void pzx_machine_init(MachineState *machine)
     DeviceState *spi_proxy = qdev_new(TYPE_PZX_SPI_PROXY);
     qdev_prop_set_string(spi_proxy, "socket-path", "/tmp/pzx-spi-nand.sock");
     qdev_prop_set_uint32(spi_proxy, "timeout-ms", 10000);
-    qdev_realize_and_unref(spi_proxy, spi_bus, &error_fatal);
+    qdev_realize(spi_proxy, spi_bus, &error_fatal);
+    qdev_connect_gpio_out(gpio, 2, qdev_get_gpio_in_named(spi_proxy, SSI_GPIO_CS, 0));
+    object_unref(OBJECT(spi_proxy));
 
     // set debug code gpio button
     for (i = 0; i < BTN_MAX; i++)
