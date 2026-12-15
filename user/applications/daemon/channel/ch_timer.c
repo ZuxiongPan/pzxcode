@@ -433,8 +433,8 @@ static void ch_timer_exit(void)
     return ;
 }
 
-DCOMP_INIT_NORMPRIO(ch_timer_init);
-DCOMP_EXIT_NORMPRIO(ch_timer_exit);
+DCOMP_INIT_CORE(ch_timer_init);
+DCOMP_EXIT_CORE(ch_timer_exit);
 
 int timer_add(uint64_t timeout_ms, uint64_t interval_ms, bool repeat,
     unsigned int modid, unsigned int msgid)

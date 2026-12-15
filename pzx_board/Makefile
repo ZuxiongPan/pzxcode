@@ -80,6 +80,7 @@ user_clean:
 	make -C $(CODE_DIR)/user/applications clean
 
 image:
+	cd $(ROOT_DIR) && make initramfs
 	$(UBOOT_DIR)/tools/mkimage -f $(CODE_DIR)/pzx_board/linux/pzx.its $(TOP_DIR)/pzx.itb
 
 boot:

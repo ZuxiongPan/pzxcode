@@ -6,9 +6,11 @@
 #include "core/dworker.h"
 #include "core/dfuncalls.h"
 
+static void dcomp_core_init(void);
 static void dcomp_highprio_init(void);
 static void dcomp_normprio_init(void);
 static void dcomp_lowprio_init(void);
+static void dcomp_core_exit(void);
 static void dcomp_highprio_exit(void);
 static void dcomp_normprio_exit(void);
 static void dcomp_lowprio_exit(void);
@@ -24,6 +26,7 @@ int main(/*int argc, const char *argv[]*/)
 
     dctx_init();
 
+    dcomp_core_init();
     dcomp_highprio_init();
     dcomp_normprio_init();
     dcomp_lowprio_init();
@@ -37,10 +40,31 @@ int main(/*int argc, const char *argv[]*/)
     dcomp_lowprio_exit();
     dcomp_normprio_exit();
     dcomp_highprio_exit();
+    dcomp_core_exit();
 
     dctx_destroy();
 
     return Success;
+}
+
+static void dcomp_core_init(void)
+{
+    extern dcomp_init_f __attribute__((weak)) __start_core_initfuncs[];
+    extern dcomp_init_f __attribute__((weak)) __stop_core_initfuncs[];
+
+    int inner_ret = Success;
+    dcomp_init_f *func = __start_core_initfuncs;
+    while (func < __stop_core_initfuncs)
+    {
+        inner_ret = (*func)();
+        if (unlikely(inner_ret != Success))
+        {
+            derror("core init %p ret %d\n", func, inner_ret);
+        }
+        func++;
+    }
+
+    return ;
 }
 
 static void dcomp_highprio_init(void)
@@ -97,6 +121,21 @@ static void dcomp_lowprio_init(void)
         {
             derror("lowprio init %p ret %d\n", func, inner_ret);
         }
+        func++;
+    }
+
+    return ;
+}
+
+static void dcomp_core_exit(void)
+{
+    extern dcomp_exit_f __attribute__((weak)) __start_core_exitfuncs[];
+    extern dcomp_exit_f __attribute__((weak)) __stop_core_exitfuncs[];
+
+    dcomp_exit_f *func = __start_core_exitfuncs;
+    while (func < __stop_core_exitfuncs)
+    {
+        (*func)();
         func++;
     }
 

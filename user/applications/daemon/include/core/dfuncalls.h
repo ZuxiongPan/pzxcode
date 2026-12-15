@@ -4,6 +4,14 @@
 typedef int (*dcomp_init_f)(void);
 typedef void (*dcomp_exit_f)(void);
 
+#define DCOMP_INIT_CORE(fn) \
+    static dcomp_init_f __core_init_##fn \
+    __attribute__((section("core_initfuncs"), used)) = fn
+
+#define DCOMP_EXIT_CORE(fn) \
+    static dcomp_exit_f __core_exit_##fn \
+    __attribute__((section("core_exitfuncs"), used)) = fn
+
 #define DCOMP_INIT_HIGHPRIO(fn) \
     static dcomp_init_f __highprio_init_##fn \
     __attribute__((section("highprio_initfuncs"), used)) = fn
