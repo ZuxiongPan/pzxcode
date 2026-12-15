@@ -5,7 +5,7 @@ import socket
 import time
 import traceback
 
-SOCKET_PATH = "/tmp/uart_fpga.sock"
+SOCKET_PATH = "/tmp/uart1.sock"
 
 SOF = 0x02
 EOF = 0x03

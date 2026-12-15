@@ -90,7 +90,7 @@ boot:
 		-netdev user,id=net0,tftp=$(TOP_DIR) \
 		-device virtio-net-device,netdev=net0 \
 		-serial mon:stdio \
-		-chardev socket,id=fpga_socket,path=/tmp/uart_fpga.sock,server=on,wait=off \
+		-chardev socket,id=fpga_socket,path=/tmp/uart1.sock,server=on,wait=off \
 		-serial chardev:fpga_socket \
 		-nographic -no-reboot
 
