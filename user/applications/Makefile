@@ -8,8 +8,8 @@ dirs-y :=
 
 dirs-y += daemon/
 dirs-$(QEMU_VIRT) += verctrl/
+dirs-$(PZX_BOARD) += evtest/
 #dirs-y += eduapp/
-#dirs-y += uevent_receiver/
 
 .PHONY: all install clean
 

@@ -25,6 +25,9 @@
 #define ChUeventId (DCOMPID_CHANNEL_START + 5U)
 #define ChUeventName "channel.uevent"
 
+#define ChInputId (DCOMPID_CHANNEL_START + 6U)
+#define ChInputName "channel.input"
+
 
 
 #define ModSignalId (DCOMPID_MODULE_START + 0U)

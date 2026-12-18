@@ -14,6 +14,7 @@ static const struct fix_dcomp_info infos[] = {
     {ChUnixDomainSocketId, ChUnixDomainSocketName},
     {ChGenericNetlinkId, ChGenericNetlinkName},
     {ChUeventId, ChUeventName},
+    {ChInputId, ChInputName},
     {ModSignalId, ModSignalName},
     {ModMemblkId, ModMemblkName},
     {ModTestId, ModTestName},

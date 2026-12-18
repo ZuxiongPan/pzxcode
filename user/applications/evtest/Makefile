@@ -1,10 +1,10 @@
-TARGET := urecv
+TARGET := evtest
 
 CFLAGS +=
 
 all: $(TARGET)
 
-$(TARGET): uevent_receiver.c
+$(TARGET): evtest.c
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
 
 install:

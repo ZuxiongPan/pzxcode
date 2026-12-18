@@ -35,6 +35,7 @@ obj-y += $(MODULE_DIR)/mod_memblk.o
 
 # selected objects
 obj-$(CONFIG_GENERIC_NETLINK) += $(CHANNEL_DIR)/ch_genl.o
+obj-$(CONFIG_INPUT) += $(CHANNEL_DIR)/ch_input.o
 obj-$(CONFIG_DAEMON_TEST) += $(MODULE_DIR)/mod_test.o
 
 ccflags-y :=

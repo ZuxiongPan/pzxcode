@@ -26,5 +26,6 @@
 #define LISTENED_CLIENT_NUM 2
 #define CLIENT_MAXNUM 5
 #define TCP_PORT 8888
+#define INPUT_EVENT_DEVICE "/dev/input/event0"
 
 #endif
