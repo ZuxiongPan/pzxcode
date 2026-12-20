@@ -177,21 +177,26 @@
 					#size-cells = <1>;
 
 					partition@0 {
+						label = "whole";
+						reg = <0x0 0x08000000>;
+					};
+
+					partition@1 {
 						label = "loader";
 						reg = <0x0 0x100000>;
 					};
 
-					partition@1 {
+					partition@2 {
 						label = "u-boot";
 						reg = <0x100000 0x700000>;
 					};
 
-					partition@2 {
+					partition@3 {
 						label = "version0";
 						reg = <0x800000 0x3000000>;
 					};
 
-					partition3 {
+					partition4 {
 						label = "version1";
 						reg = <0x3800000 0x3000000>;
 					};

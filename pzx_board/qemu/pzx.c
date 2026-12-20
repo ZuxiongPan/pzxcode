@@ -89,10 +89,43 @@ OBJECT_DECLARE_SIMPLE_TYPE(PzxSpiProxyState, PZX_SPI_PROXY)
 #define PZX_SPI_PROXY_RSP_SOF   0x5A
 #define PZX_SPI_PROXY_OP_CS     0x01
 #define PZX_SPI_PROXY_OP_XFER   0x02
+#define PZX_SPI_PROXY_OP_TRIM   0x04
+
+/*
+ * Batch transfer parameters.
+ *
+ * A synchronous socket round-trip per SPI byte starves the guest: writing
+ * one page means >2000 round-trips and a multi-millisecond stall on every
+ * page, which shows up as "hrtimer: interrupt took ..." warnings.  Instead:
+ *
+ *  - Commands that never drive MISO (write enable, program load, page read,
+ *    block erase, ...) are buffered here and answered with 0xFF immediately,
+ *    then flushed to the model as one burst when the buffer fills up or
+ *    when CS is deasserted.
+ *  - READ FROM CACHE streams are fetched ahead in PZX_SPI_READ_CHUNK blocks
+ *    (one whole page cache) using speculative dummy bytes; the bytes the
+ *    master never clocks are dropped again with OP_TRIM right before CS is
+ *    deasserted, so the model's per-transaction TX/RX log stays byte-exact.
+ *  - GET FEATURE (0x0F) is merged into one round-trip per status poll.
+ *
+ * Batching matters because every synchronous wait blocks the QEMU vCPU (and
+ * therefore guest interrupt delivery) for as long as the Python model takes
+ * to answer: one wait per page instead of thousands keeps the guest smooth.
+ */
+#define PZX_SPI_BATCH_MAX       4096
+#define PZX_SPI_READ_CHUNK      2112  /* whole page cache (2048 + 64 OOB) */
 
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0
 #endif
+
+/* How the current CS transaction is handled on the wire. */
+enum {
+    PZX_TXN_DIRECT = 0,   /* one round-trip per byte (READ ID, ...) */
+    PZX_TXN_BATCH_FF,     /* MISO is always 0xFF, buffer MOSI bytes */
+    PZX_TXN_CACHE_READ,   /* READ FROM CACHE: stream with read-ahead */
+    PZX_TXN_GET_FEATURE,  /* 0x0F: cmd + reg glued together, one reply */
+};
 
 struct PzxSpiProxyState {
     SSIPeripheral parent_obj;
@@ -101,7 +134,48 @@ struct PzxSpiProxyState {
     int client_fd;
     bool cs_active;
     Notifier exit_notifier;
+
+    /* per-CS-transaction batching state */
+    int      txn_mode;
+    uint8_t  txn_cmd;
+    uint32_t txn_bytes;
+    uint8_t  tx_buf[PZX_SPI_BATCH_MAX];
+    size_t   tx_len;
+    uint8_t  rx_buf[PZX_SPI_READ_CHUNK];
+    size_t   rx_len;
+    size_t   rx_pos;
+    uint8_t  feature_rx;  /* cached GET FEATURE data byte */
+
+    /* scratch buffers for one batched round-trip (no stack bloat) */
+    uint8_t  req_buf[PZX_SPI_BATCH_MAX * 3];
+    uint8_t  rsp_buf[PZX_SPI_BATCH_MAX * 2];
+    uint8_t  miso_buf[PZX_SPI_BATCH_MAX];
 };
+
+/*
+ * Commands that never return data on MISO: the flash only latches
+ * command/address/data-in and keeps MISO high (0xFF).  Returning 0xFF
+ * locally and forwarding the bytes later is indistinguishable from a
+ * byte-by-byte exchange, and matches what the Python model returns for
+ * every byte of these transactions.
+ */
+static bool pzx_spi_proxy_is_write_cmd(uint8_t cmd)
+{
+    switch (cmd) {
+    case 0x06: /* WRITE ENABLE */
+    case 0x04: /* WRITE DISABLE */
+    case 0xFF: /* RESET */
+    case 0x1F: /* SET FEATURE */
+    case 0x13: /* PAGE READ */
+    case 0x10: /* PROGRAM EXECUTE */
+    case 0xD8: /* BLOCK ERASE */
+    case 0x02: /* PROGRAM LOAD */
+    case 0x84: /* PROGRAM LOAD RANDOM */
+        return true;
+    default:
+        return false;
+    }
+}
 
 static void pzx_spi_proxy_exit_cleanup(Notifier *notifier, void *data)
 {
@@ -347,6 +421,150 @@ static bool pzx_spi_proxy_ensure_client(PzxSpiProxyState *s)
     return pzx_spi_proxy_accept_client(s, UDS_TIMEOUT_VAL);
 }
 
+/*
+ * Send a burst of MOSI bytes to the Python model in one round-trip and
+ * collect the MISO bytes.  The wire format is unchanged: the burst is a
+ * run of ordinary 3-byte XFER frames followed by the matching run of
+ * 2-byte responses; only the number of socket syscalls / Python wake-ups
+ * shrinks from n to one.  On any error the client is dropped and the
+ * caller answers 0xFF.
+ */
+static bool pzx_spi_proxy_xfer_batch(PzxSpiProxyState *s,
+                                     const uint8_t *mosi, uint8_t *miso,
+                                     size_t n)
+{
+    uint8_t *req = s->req_buf;
+    uint8_t *rsp = s->rsp_buf;
+    size_t i;
+
+    if (n == 0)
+    {
+        return true;
+    }
+    g_assert(n <= PZX_SPI_BATCH_MAX);
+
+    for (i = 0; i < n; i++)
+    {
+        req[i * 3 + 0] = PZX_SPI_PROXY_SOF;
+        req[i * 3 + 1] = PZX_SPI_PROXY_OP_XFER;
+        req[i * 3 + 2] = mosi[i];
+    }
+
+    if (!pzx_spi_proxy_ensure_client(s))
+    {
+        return false;
+    }
+
+    if (!pzx_spi_proxy_write_all(s->client_fd, req, n * 3) ||
+        !pzx_spi_proxy_read_all(s->client_fd, rsp, n * 2))
+    {
+        pzx_spi_proxy_drop_client(s, "SPI batch transfer I/O failed");
+        return false;
+    }
+
+    for (i = 0; i < n; i++)
+    {
+        if (rsp[i * 2] != PZX_SPI_PROXY_RSP_SOF)
+        {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "pzx-spi-proxy: invalid response header 0x%02x\n",
+                          rsp[i * 2]);
+            pzx_spi_proxy_drop_client(s, "invalid response header");
+            return false;
+        }
+        if (miso)
+        {
+            miso[i] = rsp[i * 2 + 1];
+        }
+    }
+
+    return true;
+}
+
+/* Push buffered MOSI bytes to the model as one burst. */
+static bool pzx_spi_proxy_flush_tx(PzxSpiProxyState *s)
+{
+    bool ok;
+
+    if (s->tx_len == 0)
+    {
+        return true;
+    }
+    if (!pzx_spi_proxy_ensure_client(s))
+    {
+        s->tx_len = 0;
+        return false;
+    }
+    ok = pzx_spi_proxy_xfer_batch(s, s->tx_buf, NULL, s->tx_len);
+    s->tx_len = 0;
+    return ok;
+}
+
+/*
+ * Drop the trailing bytes of a READ FROM CACHE read-ahead that the master
+ * never clocked, so the model's per-transaction TX/RX log stays exactly
+ * what was on the wire.
+ */
+static void pzx_spi_proxy_send_trim(PzxSpiProxyState *s, size_t count)
+{
+    while (count > 0 && s->client_fd >= 0)
+    {
+        uint8_t frame[3] = {
+            PZX_SPI_PROXY_SOF,
+            PZX_SPI_PROXY_OP_TRIM,
+            count > 255 ? 255 : (uint8_t)count,
+        };
+
+        if (!pzx_spi_proxy_write_all(s->client_fd, frame, sizeof(frame)))
+        {
+            pzx_spi_proxy_drop_client(s, "failed to send trim");
+            return;
+        }
+        count -= frame[2];
+    }
+}
+
+static void pzx_spi_proxy_reset_txn(PzxSpiProxyState *s)
+{
+    s->txn_mode = PZX_TXN_DIRECT;
+    s->txn_cmd = 0;
+    s->txn_bytes = 0;
+    s->tx_len = 0;
+    s->rx_len = 0;
+    s->rx_pos = 0;
+    s->feature_rx = 0xff;
+}
+
+/*
+ * Start the data phase of READ FROM CACHE: send the command/column/dummy
+ * bytes still sitting in tx_buf together with a read-ahead chunk of
+ * speculative dummy bytes, all in one round-trip.  The dummy value is
+ * 0x00, which is also what the Linux spi-pl022 driver clocks out while
+ * reading.
+ */
+static void pzx_spi_proxy_cache_refill(PzxSpiProxyState *s)
+{
+    size_t hlen = s->tx_len;
+    size_t total = hlen + PZX_SPI_READ_CHUNK;
+
+    s->rx_len = 0;
+    s->rx_pos = 0;
+
+    g_assert(total <= PZX_SPI_BATCH_MAX);
+    memset(s->tx_buf + hlen, 0x00, PZX_SPI_READ_CHUNK);
+
+    if (!pzx_spi_proxy_xfer_batch(s, s->tx_buf, s->miso_buf, total))
+    {
+        s->tx_len = 0;
+        return;
+    }
+
+    s->tx_len = 0;
+    memcpy(s->rx_buf, s->miso_buf + hlen, PZX_SPI_READ_CHUNK);
+    s->rx_len = PZX_SPI_READ_CHUNK;
+    s->rx_pos = 0;
+}
+
 static void pzx_spi_proxy_realize(SSIPeripheral *ssidev, Error **errp)
 {
     PzxSpiProxyState *s = PZX_SPI_PROXY(ssidev);
@@ -413,13 +631,40 @@ static void pzx_spi_proxy_realize(SSIPeripheral *ssidev, Error **errp)
 static int pzx_spi_proxy_set_cs(SSIPeripheral *ssidev, bool cs_level)
 {
     PzxSpiProxyState *s = PZX_SPI_PROXY(ssidev);
+    bool asserted = !cs_level;
 
-    s->cs_active = !cs_level;
-
-    if (s->client_fd >= 0)
+    if (asserted)
     {
-        pzx_spi_proxy_send_cs(s);
+        pzx_spi_proxy_reset_txn(s);
+        s->cs_active = true;
+        if (s->client_fd >= 0)
+        {
+            pzx_spi_proxy_send_cs(s);
+        }
+        return 0;
     }
+
+    /* CS deasserted: finish the transaction in order. */
+    if (s->client_fd < 0)
+    {
+        s->cs_active = false;
+        pzx_spi_proxy_reset_txn(s);
+        return 0;
+    }
+
+    /* 1. bytes the model has not seen yet (buffered write/control bytes) */
+    pzx_spi_proxy_flush_tx(s);
+
+    /* 2. bytes we prefetched but the master never clocked */
+    if (s->rx_len > s->rx_pos)
+    {
+        pzx_spi_proxy_send_trim(s, s->rx_len - s->rx_pos);
+    }
+
+    /* 3. close the transaction (the model logs the TX/RX dump here) */
+    s->cs_active = false;
+    pzx_spi_proxy_send_cs(s);
+    pzx_spi_proxy_reset_txn(s);
 
     return 0;
 }
@@ -427,35 +672,106 @@ static int pzx_spi_proxy_set_cs(SSIPeripheral *ssidev, bool cs_level)
 static uint32_t pzx_spi_proxy_transfer(SSIPeripheral *ssidev, uint32_t value)
 {
     PzxSpiProxyState *s = PZX_SPI_PROXY(ssidev);
-    uint8_t request[3] = {
-        PZX_SPI_PROXY_SOF,
-        PZX_SPI_PROXY_OP_XFER,
-        value & 0xff,
-    };
-    uint8_t response[2];
+    uint8_t mosi = value & 0xff;
+    uint32_t idx;
 
-    if (!pzx_spi_proxy_ensure_client(s))
+    if (!s->cs_active)
     {
+        /* Not selected: the model ignores these bytes and answers 0xFF. */
         return 0xff;
     }
 
-    if (!pzx_spi_proxy_write_all(s->client_fd, request, sizeof(request)) ||
-        !pzx_spi_proxy_read_all(s->client_fd, response, sizeof(response)))
+    idx = s->txn_bytes;
+
+    if (idx == 0)
     {
-        pzx_spi_proxy_drop_client(s, "SPI transfer I/O failed");
+        s->txn_cmd = mosi;
+        if (pzx_spi_proxy_is_write_cmd(mosi))
+        {
+            s->txn_mode = PZX_TXN_BATCH_FF;
+        }
+        else if (mosi == 0x0B || mosi == 0x03)
+        {
+            s->txn_mode = PZX_TXN_CACHE_READ;
+        }
+        else if (mosi == 0x0F)
+        {
+            s->txn_mode = PZX_TXN_GET_FEATURE;
+        }
+        else
+        {
+            s->txn_mode = PZX_TXN_DIRECT;
+        }
+    }
+    s->txn_bytes = idx + 1;
+
+    switch (s->txn_mode)
+    {
+    case PZX_TXN_BATCH_FF:
+        /* MISO stays 0xFF; the model receives these bytes at flush time. */
+        s->tx_buf[s->tx_len++] = mosi;
+        if (s->tx_len == PZX_SPI_BATCH_MAX)
+        {
+            pzx_spi_proxy_flush_tx(s);
+        }
         return 0xff;
+
+    case PZX_TXN_CACHE_READ:
+    {
+        /* 0x0B: cmd + 2-byte column + 1 dummy; 0x03: cmd + 2-byte column */
+        uint32_t hdr = (s->txn_cmd == 0x0B) ? 4 : 3;
+
+        if (idx < hdr)
+        {
+            s->tx_buf[s->tx_len++] = mosi;
+            return 0xff;
+        }
+        if (s->rx_pos == s->rx_len)
+        {
+            pzx_spi_proxy_cache_refill(s);
+            if (s->rx_len == 0)
+            {
+                return 0xff;
+            }
+        }
+        return s->rx_buf[s->rx_pos++];
     }
 
-    if (response[0] != PZX_SPI_PROXY_RSP_SOF)
+    case PZX_TXN_GET_FEATURE:
     {
-        qemu_log_mask(LOG_GUEST_ERROR,
-                      "pzx-spi-proxy: invalid response header 0x%02x\n",
-                      response[0]);
-        pzx_spi_proxy_drop_client(s, "invalid response header");
-        return 0xff;
+        /* 0x0F cmd, 1-byte register address, then the value: MISO is 0xFF
+         * for the first two bytes (the model answers the reg address with
+         * 0xFF and repeats the register value for any further clock). */
+        if (idx < 2)
+        {
+            s->tx_buf[s->tx_len++] = mosi;
+            return 0xff;
+        }
+        if (idx == 2)
+        {
+            uint8_t rx[3];
+
+            s->tx_buf[s->tx_len++] = mosi;
+            g_assert(s->tx_len == 3);
+            if (pzx_spi_proxy_xfer_batch(s, s->tx_buf, rx, 3))
+            {
+                s->feature_rx = rx[2];
+            }
+            s->tx_len = 0;
+            return s->feature_rx;
+        }
+        return s->feature_rx;
     }
 
-    return response[1];
+    case PZX_TXN_DIRECT:
+    default:
+    {
+        uint8_t rx = 0xff;
+
+        pzx_spi_proxy_xfer_batch(s, &mosi, &rx, 1);
+        return rx;
+    }
+    }
 }
 
 static void pzx_spi_proxy_unrealize(DeviceState *dev)
@@ -480,6 +796,7 @@ static void pzx_spi_proxy_instance_init(Object *obj)
     s->client_fd = -1;
     s->cs_active = false;
     s->exit_notifier.notify = pzx_spi_proxy_exit_cleanup;
+    pzx_spi_proxy_reset_txn(s);
 }
 
 static void pzx_spi_proxy_class_init(ObjectClass *klass, const void *data)

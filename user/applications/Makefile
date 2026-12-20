@@ -8,7 +8,7 @@ dirs-y :=
 
 dirs-y += daemon/
 dirs-$(QEMU_VIRT) += verctrl/
-dirs-$(PZX_BOARD) += evtest/
+# dirs-$(PZX_BOARD) += evtest/
 #dirs-y += eduapp/
 
 .PHONY: all install clean
