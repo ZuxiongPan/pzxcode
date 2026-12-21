@@ -217,7 +217,6 @@ static void uart_fpga_handle_payload(struct uart_fpga *fpga,
 				      const u8 *payload, u8 len)
 {
 	unsigned long flags;
-	bool notify_temperature = false;
 	bool schedule_time = false;
 	bool stopping;
 	int temperature;
@@ -252,16 +251,11 @@ static void uart_fpga_handle_payload(struct uart_fpga *fpga,
 
 			if (fpga->temperature_pending) {
 				fpga->temperature_pending = false;
-				notify_temperature = true;
 			}
 		}
 		spin_unlock_irqrestore(&fpga->data_lock, flags);
-
-		if (notify_temperature) {
-			dev_info(&fpga->serdev->dev,
-				 "FPGA temperature: %d Celsius\n", temperature);
-			complete(&fpga->temperature_done);
-		}
+		complete(&fpga->temperature_done);
+		
 		return;
 	}
 

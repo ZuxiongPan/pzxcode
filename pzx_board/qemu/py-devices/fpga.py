@@ -14,7 +14,6 @@ MAX_PAYLOAD = 250
 
 FPGA_VERSION = "PZX-FPGA-V2.0"
 
-
 def dump_data(tag, data):
     """Print raw data in HEX and ASCII formats."""
     hex_data = " ".join(f"{b:02X}" for b in data)
@@ -23,9 +22,8 @@ def dump_data(tag, data):
         for b in data
     )
 
-    print(f"{tag} len={len(data)}")
-    print(f"    HEX  : {hex_data}")
-    print(f"    ASCII: {ascii_data}")
+    print(f"{tag} HEX({hex_data})")
+    print(f"{tag} len=({len(data)}) ASCII({ascii_data})")
 
 
 def make_frame(payload):
@@ -101,7 +99,7 @@ def handle_command(payload):
     elif command == "TEMPERATURE":
         temperature = random.randint(-40, 120)
         response = f"TEMP:{temperature}".encode("ascii")
-        print(f"[*] Generated temperature: {temperature} C")
+        print(f"[*] Generated temperature: {temperature} Celsius")
 
     else:
         response = b"UNKNOWN_CMD"
@@ -118,24 +116,15 @@ def send_response(sock, payload):
 
     sock.sendall(frame)
 
-    print("[+] Response sent successfully")
-
 
 def main():
-    print("[*] Starting UART FPGA simulator")
-    print(f"[*] Socket path: {SOCKET_PATH}")
-    print(f"[*] FPGA version: {FPGA_VERSION}")
-    print("[*] Temperature range: -40 to 120 C")
-    print("[*] Temperature mode: request-response")
 
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 
     try:
-        print("[*] Connecting to QEMU...")
         sock.connect(SOCKET_PATH)
 
-        print("[+] Connected to QEMU")
-        print("[*] Waiting for UART commands")
+        print("[+] Connected to QEMU, Waiting for UART commands")
 
         sock.settimeout(1.0)
         rx_buffer = bytearray()
@@ -148,9 +137,6 @@ def main():
                     print("[!] QEMU disconnected")
                     break
 
-                print("\n========== UART RX ==========")
-                dump_data("[RX RAW]", chunk)
-
                 rx_buffer.extend(chunk)
 
                 frames = parse_frames(rx_buffer)
@@ -158,7 +144,6 @@ def main():
                 for frame, payload in frames:
                     print("[+] Valid frame received")
                     dump_data("[RX FRAME]", frame)
-                    dump_data("[RX PAYLOAD]", payload)
 
                     response = handle_command(payload)
                     send_response(sock, response)
