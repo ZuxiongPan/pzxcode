@@ -113,7 +113,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(PzxSpiProxyState, PZX_SPI_PROXY)
  * to answer: one wait per page instead of thousands keeps the guest smooth.
  */
 #define PZX_SPI_BATCH_MAX       4096
-#define PZX_SPI_READ_CHUNK      2112  /* whole page cache (2048 + 64 OOB) */
+#define PZX_SPI_READ_CHUNK      64  /* read-ahead size in bytes */
 
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0
@@ -260,6 +260,13 @@ static void pzx_sysctl_init(Object *obj)
             state, "pzx-sysctl", 0x1000);
     sysbus_init_mmio(dev, &state->iomem);
 }
+
+static const TypeInfo pzx_sysctl_type_info = {
+    .name = TYPE_PZX_SYSCTL,
+    .parent = TYPE_SYS_BUS_DEVICE,
+    .instance_size = sizeof(PzxSysctlState),
+    .instance_init = pzx_sysctl_init,
+};
 
 // pzx-spi-proxy device
 static bool pzx_spi_proxy_write_all(int fd, const uint8_t *buf, size_t len)
@@ -1040,13 +1047,6 @@ static void pzx_machine_class_init(ObjectClass *oc, const void *data)
 // debug code
     object_class_property_add_str(oc, "btn_press", NULL, pzx_set_btn_press_ms);
 }
-
-static const TypeInfo pzx_sysctl_type_info = {
-    .name = TYPE_PZX_SYSCTL,
-    .parent = TYPE_SYS_BUS_DEVICE,
-    .instance_size = sizeof(PzxSysctlState),
-    .instance_init = pzx_sysctl_init,
-};
 
 static const TypeInfo pzx_machine_type_info = {
     .name = TYPE_PZX_MACHINE,

@@ -58,6 +58,7 @@ from __future__ import annotations
 
 import argparse
 import gc
+import mmap
 import os
 import queue
 import re
@@ -143,10 +144,25 @@ class SpiNandModel:
                 f"spi_nand: bad image size for {self.image_path}: {size} "
                 f"(expected {IMAGE_SIZE})")
         self.fd = os.open(self.image_path, os.O_RDWR)
+        try:
+            self.image = mmap.mmap(self.fd, 0, access=mmap.ACCESS_WRITE)
+        except Exception:
+            os.close(self.fd)
+            raise
 
         self.cache = bytearray(FF_PAGE)
         self.reset_registers()
         self.start_transaction()
+
+    def close(self):
+        """Flush the shared mapping and release the image resources."""
+        try:
+            self.image.flush()
+        finally:
+            try:
+                self.image.close()
+            finally:
+                os.close(self.fd)
 
     # ---- chip state --------------------------------------------------------
     def reset_registers(self):
@@ -345,17 +361,16 @@ class SpiNandModel:
     def page_read(self, row):
         """0x13: load page `row` (data + OOB) into the cache."""
         if row < TOTAL_PAGES:
-            data = os.pread(self.fd, PAGE_STRIDE, row * PAGE_STRIDE)
-            if len(data) < PAGE_STRIDE:
-                data = data + b"\xff" * (PAGE_STRIDE - len(data))
-            self.cache[:] = data
+            offset = row * PAGE_STRIDE
+            self.cache[:] = self.image[offset:offset + PAGE_STRIDE]
         else:
             self.cache[:] = FF_PAGE
 
     def program_execute(self, row):
         """0x10: write the cache back to page `row` (needs WRITE ENABLE)."""
         if self.write_enabled and row < TOTAL_PAGES:
-            os.pwrite(self.fd, bytes(self.cache), row * PAGE_STRIDE)
+            offset = row * PAGE_STRIDE
+            self.image[offset:offset + PAGE_STRIDE] = self.cache
         self.write_enabled = False
 
     def block_erase(self, row):
@@ -363,7 +378,8 @@ class SpiNandModel:
         if self.write_enabled:
             block = row // PAGES_PER_BLOCK
             if block < BLOCK_COUNT:
-                os.pwrite(self.fd, FF_BLOCK, block * BLOCK_STRIDE)
+                offset = block * BLOCK_STRIDE
+                self.image[offset:offset + BLOCK_STRIDE] = FF_BLOCK
         self.write_enabled = False
 
 
@@ -494,8 +510,9 @@ def serve(sock: socket.socket, model: SpiNandModel, log: AsyncLog) -> None:
                 vals = inbox[pos + 2:q:3]
                 if selected:
                     rx = model.transfer_many(vals)
-                    tx_bytes.extend(vals)
-                    rx_bytes.extend(rx)
+                    if log.enabled:
+                        tx_bytes.extend(vals)
+                        rx_bytes.extend(rx)
                 else:
                     rx = b"\xff" * len(vals)
                 n = len(rx)
@@ -562,6 +579,7 @@ def main() -> None:
                 pass
     finally:
         log.close()
+        model.close()
 
 
 if __name__ == "__main__":
