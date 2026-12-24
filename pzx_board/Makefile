@@ -74,6 +74,10 @@ user:
 	make -C $(CODE_DIR)/user/applications install
 	cp $(CROSS_COMPILER_DIR)/aarch64-none-linux-gnu/libc/lib/ld-linux-aarch64.so.1 $(ROOT_DIR)/lib/ -f
 	cp $(CROSS_COMPILER_DIR)/aarch64-none-linux-gnu/libc/lib64/libc.so.6 $(ROOT_DIR)/lib64/ -f
+# 	cp $(CROSS_COMPILER_DIR)/aarch64-none-linux-gnu/libc/lib64/libm.so.6 $(ROOT_DIR)/lib64/ -f
+# 	cp $(CROSS_COMPILER_DIR)/aarch64-none-linux-gnu/lib64/libasan.so.8 $(ROOT_DIR)/lib64/ -f
+# 	cp $(CROSS_COMPILER_DIR)/aarch64-none-linux-gnu/lib64/libtsan.so.2 $(ROOT_DIR)/lib64/ -f
+# 	cp $(CROSS_COMPILER_DIR)/aarch64-none-linux-gnu/lib64/libgcc_s.so.1 $(ROOT_DIR)/lib64/ -f
 
 user_clean:
 	make -C $(CODE_DIR)/user/lib clean
